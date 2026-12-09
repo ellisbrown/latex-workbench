@@ -71,7 +71,7 @@ def run_unit_checks():
     for check in (layout_checks, matching_checks, confinement_checks, build_link_checks, build_folder_checks, shared_build_checks, shutdown_tool_checks, shown_notes_checks, stale_source_checks, bounds_checks, failed_export_checks,
                   waiting_download_checks, tool_timeout_checks, runner_checks, settings_checks, local_mode_checks, guard_checks, open_request_checks, standby_snapshot_checks, parent_watch_checks, timing_checks,
                   code_updated_checks, static_file_checks, source_swap_checks, forward_cache_checks, forward_script_checks, link_checks, completion_checks, assets_checks, search_checks, logs_checks, presence_checks, word_column_checks, venue_checks, diff_retry_checks,
-                  arxiv_strip_checks, graphics_synctex_checks, turned_page_checks, shown_synctex_checks, baseline_failure_checks, connection_cap_checks,
+                  arxiv_strip_checks, graphics_synctex_checks, note_site_checks, turned_page_checks, shown_synctex_checks, baseline_failure_checks, connection_cap_checks,
                   header_deadline_checks, tex_text_checks, note_display_checks, failed_answer_checks, missing_source_checks, in_flight_checks, note_limit_checks, perf_checks, bib_checks, files_checks, history_checks, agent_checks,
                   notes_checks):
         check()
@@ -1251,6 +1251,148 @@ def graphics_synctex_checks():
        " its .bib entry")
 
 
+def sp(points):
+    """PDF points as SyncTeX's scaled points."""
+    return round(points * 72.27 / 72 * 65536)
+
+
+# A SyncTeX page as pdfTeX records a table's row label: the page's box (line 14 of setup.tex, where TeX broke the page)
+# and the float's (floats/tab.tex:12, its \end{table}) around the row's box (tables/body.tex:7, the line after the row)
+# around the label's cell (tables/body.tex:6), which holds no glue, so that synctex edit can answer the page's box; glue
+# on the row's baseline in the next cell; and the page's paragraph's last glue, on a line of text below the table.
+NOTE_SYNCTEX = f"""SyncTeX Version:1
+Input:1:/paper/setup.tex
+Input:2:/paper/floats/tab.tex
+Input:3:/paper/tables/body.tex
+Output:pdf
+Magnification:1000
+Unit:1
+X Offset:0
+Y Offset:0
+Content:
+!100
+{{1
+[1,14:{sp(72)},{sp(721)}:{sp(468)},{sp(657)},0
+[2,12:{sp(71)},{sp(224)}:{sp(470)},{sp(121)},0
+(3,7:{sp(71)},{sp(184)}:{sp(470)},{sp(8)},{sp(2)}
+(3,6:{sp(71)},{sp(184)}:{sp(62)},{sp(8)},{sp(2)}
+)
+g3,6:{sp(140)},{sp(184)}:{sp(4)}
+)
+]
+g1,14:{sp(100)},{sp(240)}:{sp(4)}
+]
+}}1
+"""
+NOTE_SETUP = "".join(f"Line {n} of the setup.\n" for n in range(1, 13)) + "Kilo lima stays here.\n\n" + \
+    "".join(f"Line {n} of the setup.\n" for n in range(15, 19)) + "Its conditioning comes from the backbone.\n"
+NOTE_TABLE = ("\\begin{table}[t]\n\\centering\n\\caption{\n    \\textbf{Alpha bravo charlie delta.}\n"
+              "    Echo foxtrot \\method golf hotel.\n% a comment line\n% another\n% third\n}\n\\label{tab:x}\n"
+              "\\input{tables/body}\n\\end{table}\nThe prose after it says echo foxtrot \\method golf too.\n")
+NOTE_BODY = ("\\begin{tabular}{lcc}\n\\toprule\n & Alpha & Beta \\\\\n\\midrule\nCapacity & None & Before mike \\\\\n"
+             "Conditioning & Hidden states & Queries \\\\\n\\bottomrule\n\\end{tabular}\n")
+
+
+def note_site_checks():
+    """Where a note on selected PDF text goes (note_writer.find_site, add_site, add_note; synctex.lines_near): SyncTeX
+    puts a caption's words on the line of its closing brace, and a table cell without glue may answer the page's box,
+    so the words are also looked for in all of the caption and on the lines recorded around the point (the cell's);
+    the paper's macros count as the text they typeset; a caption's label (Table 1), which the source lacks, takes the
+    note to the start of the caption's text; and a file that an \\input on the line reads is searched too. A citation's
+    optional arguments stay whole."""
+    from latex_workbench import note_writer, synctex
+    with tempfile.TemporaryDirectory(prefix="latex-workbench-check-") as tmp:
+        synctex_gz = os.path.join(tmp, "main-live.synctex.gz")
+        with gzip.open(synctex_gz, "wt") as f:
+            f.write(NOTE_SYNCTEX)
+        near = synctex.lines_near(synctex_gz, 1, 100, 180, 4, text=True)
+        every = synctex.lines_near(synctex_gz, 1, 100, 180, 4)
+        if near != [("/paper/tables/body.tex", 6), ("/paper/tables/body.tex", 7)] or len(every) != 4 or \
+                synctex.line_at(synctex_gz, 1, 100, 180) != ("/paper/tables/body.tex", 6):
+            fail(f"the lines recorded around a table cell, as text (want the cell's and its row's, no vertical box): {near};"
+                 f" all of them: {every}")
+        put_bytes(os.path.join(tmp, "build", "main-live.synctex.gz"), read_bytes(synctex_gz))
+        weak = synctex.nearby_sources(tmp, "main.pdf", 1, 100, 180, False, ("/paper/setup.tex", 14))
+        strong = synctex.nearby_sources(tmp, "main.pdf", 1, 100, 180, False, ("/paper/tables/body.tex", 6))
+        if weak != [("/paper/tables/body.tex", 6), ("/paper/tables/body.tex", 7), ("/paper/setup.tex", 14)] or \
+                strong != [("/paper/tables/body.tex", 6), ("/paper/tables/body.tex", 7)]:
+            fail(f"the lines to try for a note: synctex edit's answer last when its line has no text near the point (the"
+                 f" page's box), first otherwise: {weak}; {strong}")
+    macros = note_writer.macro_letters({"method": "FooNet\\xspace", "empty": "\\relax", "both": "\\method{} too",
+                                        "gap": "\\phantom{\\method}"})
+    if macros != {"method": "foonet", "both": "foonettoo"}:
+        fail(f"macro_letters: {macros}")
+    table, body = ("tab", NOTE_TABLE, 9), ("body", NOTE_BODY, 6)
+
+    def site(sources, selection, included=None):
+        found = note_writer.find_site(sources, selection, macros, included)
+        return found and (found[0], found[1][found[2]:found[2] + 16], found[3], found[4])
+
+    cases = [  # (sources, selection, (key, the text right after the note, dropped, lead))
+        ([table], "Table 1", ("tab", "\\textbf{Alpha br", 0, True)),
+        ([table], "Table 1 Alpha bravo", ("tab", " charlie delta.}", 0, False)),
+        ([table], "Fig. 2: bravo charlie", ("tab", " delta.}\n    Ech", 0, False)),
+        ([table], "Alpha bravo charlie delta.", ("tab", "\n    Echo foxtro", 0, False)),
+        ([table], "Echo foxtrot FooNet", ("tab", " golf hotel.\n% a", 0, False)),
+        ([table], "foxtrot FooNet golf", ("tab", " hotel.\n% a comm", 0, False)),
+        ([("cap", "\\caption{\n  Echo foxtrot golf.\n  x\n  x\n  x\n}\nEcho foxtrot golf again.\n", 6)], "Echo foxtrot golf.",
+         ("cap", "\n  x\n  x\n  x\n}\nE", 0, False)),
+        ([table], "the Table 1", None),
+        ([("setup", NOTE_SETUP, 14), body, ("body", NOTE_BODY, 7)], "Conditioning", ("body", " & Hidden states", 0, False)),
+        ([("setup", NOTE_SETUP, 14), body], "Kilo lima Before", ("setup", " stays here.\n\nLi", 1, False)),
+        ([body], "Hidden states", (("body", " & Queries \\\\\n\\b", 0, False))),
+        ([("parent", "Some text.\n\\input{tables/body}\nMore text.\n", 2)], "Hidden states", None),
+        ([("prose", "\\caption{\n  Kilo lima mike.\n} The prose says kilo lima mike too.\n", 3)], "says kilo lima mike",
+         ("prose", " too.\n", 0, False)),
+        ([("prose", "Text.\nAlpha bravo charlie delta, in the prose.\n", 2), table], "Alpha bravo charlie delta",
+         ("prose", " in the prose.\n", 0, False)),
+        ([("prose", "The prose says kilo lima mike. \\caption{\n  Kilo lima mike again.\n}\n", 1)], "kilo lima mike",
+         ("prose", " \\caption{\n  Kil", 0, False)),
+        ([("prose", "The charlie golf in \\cref{x}.\n", 1), ("cap", "\\caption{\n  The charlie golf in Table 1.\n}\n", 3)],
+         "charlie golf in Table 1", ("prose", " \\cref{x}.\n", 2, False)),
+    ]
+    wrong = [(selection, got, want) for sources, selection, want in cases if (got := site(sources, selection)) != want]
+    rows = lambda key, raw, lo, hi: [("body", NOTE_BODY)] if "\\input{tables/body}" in raw[lo:hi] else []
+    got = site([("parent", "Some text.\n\\input{tables/body}\nMore text.\n", 2)], "Hidden states", rows)
+    if got != ("body", " & Queries \\\\\n\\b", 0, False):
+        wrong.append(("Hidden states, through \\input", got, "in tables/body"))
+    for phantom in ("Room for \\phantom{\\method} and then FooNet itself.\n", "Room for \\phantom\\method{} then FooNet itself.\n",
+                    "\\settowidth{\\gap}{\\method}Room, then FooNet itself.\n", "Room for \\gap{} then FooNet itself.\n"):
+        if note_writer.note_site(phantom, 1, "FooNet", macros) != (phantom.index(" itself"), 0):
+            wrong.append((f"FooNet, in {phantom!r}", note_writer.note_site(phantom, 1, "FooNet", macros), "after FooNet"))
+    cite = "We follow the survey~\\citep[see][Ch.~3 and 4]{doe2021} closely.\n"
+    if note_writer.note_site(cite, 1, "the survey") != (cite.index(" closely"), 0):
+        wrong.append(("the survey (cited)", note_writer.note_site(cite, 1, "the survey"), "after the citation"))
+    if wrong:
+        fail("notes at the wrong place (selection, got, want): " + "; ".join(map(repr, wrong)))
+    with tempfile.TemporaryDirectory(prefix="latex-workbench-check-") as tmp:
+        for name, text in (("main.tex", "\\documentclass{article}\n\\newcommand{\\method}{FooNet\\xspace}\n\\begin{document}\n"
+                                        "\\input{floats/tab}\n\\end{document}\n"),
+                           ("floats/tab.tex", NOTE_TABLE), ("tables/body.tex", NOTE_BODY),
+                           ("build/main-live.fls", "INPUT ./main.tex\nINPUT ./floats/tab.tex\nINPUT ./tables/body.tex\n")):
+            put(os.path.join(tmp, name), text)
+        root = os.path.realpath(tmp)
+        files = {os.path.join(root, p): p for p in ("main.tex", "floats/tab.tex", "tables/body.tex")}
+        src = os.path.join(root, "floats", "tab.tex")
+        req = {"pdf": "main.pdf", "text": "On the table", "selection": "Table 1"}
+        status, found = note_writer.add_site(root, files, (src, NOTE_TABLE, 9), [(src, 9)], req)
+        if status != 200 or found[0] != src or found[2][2] is not True:
+            fail(f"add_site for a caption's label: {status} {found}")
+        note_writer.add_note(src, "floats/tab.tex", NOTE_TABLE, found[2], "eb", "EB", req, ["eb"])
+        if "\\caption{\n    \\eb{On the table} \\textbf{Alpha" not in read_text(src):
+            fail(f"a note on a caption's label is not at the start of its text:\n{read_text(src)}")
+        req = {"pdf": "main.pdf", "text": "Two lines?", "selection": "Conditioning"}
+        main, body = os.path.join(root, "main.tex"), os.path.join(root, "tables", "body.tex")
+        status, found = note_writer.add_site(root, files, (main, read_text(main), 4), [(body, 6), (main, 4)], req)
+        if status != 200 or found[0] != body:
+            fail(f"add_site for a row label that SyncTeX puts on another file's line: {status} {found}")
+        status, found = note_writer.add_site(root, files, (src, read_text(src), 9), [(src, 9)], {**req, "selection": "Zulu yankee"})
+        if status != 422 or "floats/tab.tex:9" not in found.get("error", ""):
+            fail(f"add_site for words that are nowhere: {status} {found}")
+    ok("notes go after the selected words in a caption (SyncTeX's line is its closing brace), at its start for its label,"
+       " in a table cell that SyncTeX puts elsewhere, through the paper's macros and an \\input, and after a whole citation")
+
+
 def turned_synctex():
     """A SyncTeX file of four pages (612 x 792 points), as pdflscape's pages record their bodies: a portrait page; a page
     whose body graphicx rotates by 90 degrees around (477.48, 672.75), from a box with no width there (/Rotate 90); one
@@ -2173,7 +2315,8 @@ def note_limit_checks():
                           ("long LaTeX in an edit", {**note, "action": "edit", "latex": long})):
             if note_writer.note_request(server, req, owner)[0] != 413:
                 fail(f"{what} past {note_writer.NOTE_LIMIT} characters as written was taken")
-        added = note_writer.add_note(main, "main.tex", before.decode(), 3, "eb", "EB", {"text": "\\" * 200, "selection": "words here"}, ["eb"])
+        added = note_writer.add_site(root, {os.path.realpath(main): main}, (os.path.realpath(main), before.decode(), 3),
+                                     [(os.path.realpath(main), 3)], {"pdf": "main.pdf", "text": "\\" * 200, "selection": "words here"})
         if added[0] != 413 or read_bytes(main) != before:
             fail(f"a note of 200 backslashes (3200 characters escaped) was added: {added}")
         if note_writer.note_request(server, {**note, "action": "reply", "text": "y" * note_writer.NOTE_LIMIT}, owner)[0] != 200:

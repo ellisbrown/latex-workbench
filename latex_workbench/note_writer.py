@@ -13,11 +13,11 @@ import unicodedata
 from . import config
 from .commits import charge, commit_others, paused, remember_write, source_budget, updating
 from .files import fls_file, project_tex_files, within
-from .latex import blank_comments, brace_group, escaped, false_blocks, read_tex
+from .latex import INPUT_RE, blank_comments, brace_group, escaped, false_blocks, project_macros, read_tex
 from .notes import declared_notes, escape_note, note_kinds, notes, shown_notes, source_digests
 from .roles import at_least
 from .sources import EDITABLE_SIZE, NOTE_LOCK, SourceChanged, SourceTooBig, read_source, write_source, wrote
-from .synctex import inverse_search
+from .synctex import inverse_search, nearby_sources
 
 
 # Characters pdflatex sets from UTF-8 without extra packages: ASCII, Latin-1, and the usual
@@ -41,9 +41,12 @@ def too_long(written):
 
 CMD_RE = re.compile(r"\\([a-zA-Z@]+)\*?|\\.?", re.S)
 # Commands whose (first) argument is not typeset as written: references, citations, labels,
-# environment names, file names, colors, lengths.
+# environment names, file names, colors, lengths, space as wide as some text, a caption's type and settings, text
+# measured for a length.
 NO_TEXT_ARG_RE = re.compile(r"[a-zA-Z]*ref|[a-zA-Z]*cite[a-zA-Z]*|label|begin|end|includegraphics|input|include|"
-                            r"url|href|[hv]space|(?:text|page)?color|definecolor|setlength|addtolength")
+                            r"url|href|[hv]space|[hv]?phantom|(?:text|page)?color|definecolor|setlength|addtolength|captionof|captionsetup|"
+                            r"setto(?:width|height|depth)")
+TWO_ARGS_RE = re.compile(r"setto(?:width|height|depth)")  # (of those, the ones whose second argument is not typeset either)
 HEADING_RE = re.compile(r"\\(?:part|chapter|(?:sub)*section|(?:sub)?paragraph|title)\*?\s*$")
 PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t]*\n")
 
@@ -59,9 +62,21 @@ def plain_key(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text).casefold() if c.isalnum())
 
 
-def source_letters(raw, lo, hi):
+def macro_letters(macros):
+    """{name: plain_key of the text it typesets} for the paper's macros without arguments (latex.project_macros'
+    {name: body}) that typeset some, e.g. \\newcommand{\\method}{FooNet\\xspace}: the PDF shows that text, not the name.
+    Read as source_letters reads the source (no \\phantom's text), with the macros they use, six deep."""
+    letters = {}
+    for _ in range(6):
+        letters = {name: source_letters(body, 0, len(body), letters)[0][:1000] for name, body in macros.items()}
+    return {name: key for name, key in letters.items() if key}
+
+
+def source_letters(raw, lo, hi, macros=None):
     """(key, at): plain_key of raw[lo:hi] as it would typeset, roughly (without comments, command
-    names, or the arguments of NO_TEXT_ARG_RE commands), with at[i] the index in raw of key[i]."""
+    names, or the arguments of NO_TEXT_ARG_RE commands; a macro of the paper's in macros, macro_letters'
+    {name: letters}, as its letters), with at[i] the index in raw of key[i] (for a macro's letters, the
+    end of its name)."""
     key, at, i = [], [], lo
     while i < hi:
         c = raw[i]
@@ -72,17 +87,22 @@ def source_letters(raw, lo, hi):
             m = CMD_RE.match(raw, i)
             i = m.end()
             if m.group(1) and NO_TEXT_ARG_RE.fullmatch(m.group(1)):
-                braced = False
+                args = 2 if TWO_ARGS_RE.fullmatch(m.group(1)) else 1
                 while i < hi:
                     if raw[i].isspace():
                         i += 1
                     elif raw[i] == "[":
                         i = raw.find("]", i)
                         i = hi if i < 0 else i + 1
-                    elif raw[i] == "{" and not braced:
-                        i, braced = brace_group(raw, i)[1], True
+                    elif raw[i] == "{" and args:
+                        i, args = brace_group(raw, i)[1], args - 1
+                    elif raw[i] == "\\" and args:  # (an argument without braces: \phantom\method)
+                        i, args = CMD_RE.match(raw, i).end(), args - 1
                     else:
                         break
+            elif m.group(1) and macros and m.group(1) in macros:
+                key.extend(macros[m.group(1)])
+                at.extend([m.end() - 1] * len(macros[m.group(1)]))
         else:
             for k in plain_key(c):
                 key.append(k)
@@ -91,10 +111,25 @@ def source_letters(raw, lo, hi):
     return "".join(key), at
 
 
+def bracket_end(raw, i):
+    """Index after the [...] at raw[i] (an optional argument, its braces balanced), or after the [ alone if it
+    doesn't close before a paragraph break."""
+    depth = 0
+    for j in range(i + 1, len(raw)):
+        c = raw[j]
+        depth += {"{": 1, "}": -1}.get(c, 0)
+        if depth < 0 or c == "\n" and PARAGRAPH_BREAK_RE.match(raw, j):
+            break
+        if c == "]" and depth == 0:
+            return j + 1
+    return i + 1
+
+
 def token_end(raw, i):
     """Index after the rest of the token raw[i - 1] belongs to: on through punctuation, closing
-    braces, and attached commands such as ~\\cite{...}, to the next space outside braces and math;
-    never past a comment, an alignment tab &, or a row break \\\\."""
+    braces, and attached commands such as ~\\cite{...} (with their optional arguments, spaces and
+    all), to the next space outside braces and math; never past a comment, an alignment tab &, or a
+    row break \\\\."""
     depth = 0
     math = raw.count("$", raw.rfind("\n", 0, i) + 1, i) % 2 == 1
     while i < len(raw):
@@ -103,6 +138,8 @@ def token_end(raw, i):
             if raw.startswith("\\\\", i):
                 break
             i = CMD_RE.match(raw, i).end()
+            while raw.startswith("[", i):  # (as \citep[see][p.~3]{key})
+                i = bracket_end(raw, i)
             continue
         if c in "%&" or (c.isspace() and depth == 0 and not math):
             break
@@ -116,29 +153,143 @@ def token_end(raw, i):
     return i
 
 
-def note_site(raw, line, selection):
+RADII = (3, 12, 40)  # (lines around SyncTeX's: it is usually right; look further only if need be)
+LABEL_NUMBER_RE = re.compile(r"[a-z]?\d+[a-z\d]*")  # (the number of a caption's label, as plain_key has it: 1, a1, s3, 2b)
+CAPTION_RE = re.compile(r"\\(?:sub)?caption(of)?\*?\s*")
+SPACES_RE = re.compile(r"[\s\x7f]*")  # (white space, and blank_comments' mark of a line that was all comment)
+
+
+def selection_words(selection):
+    """The selected PDF text's words, as plain_key has them (none empty)."""
+    return [k for k in map(plain_key, selection.split()) if k]
+
+
+def line_starts(raw):
+    return [0] + [m.end() for m in re.finditer("\n", raw)]
+
+
+def around(starts, first, last, radius, size):
+    """(lo, hi): the indexes of the lines from radius lines before line first to radius lines after line last
+    (1-based; starts: line_starts)."""
+    lo = starts[max(0, first - 1 - radius)]
+    return lo, starts[last + radius] if last + radius < len(starts) else size
+
+
+def words_hit(raw, lo, hi, line, starts, words, macros=None):
+    """Where in raw[lo:hi] a note after the selection's words (selection_words) goes: (index, dropped, span), or None.
+    After the token where the selection's last words end, the occurrence nearest line (starts: line_starts); trailing
+    words not found in the source (math, references) are dropped (dropped counts them), and span is how many of the
+    words before them matched (up to 4)."""
+    key, at = source_letters(raw, lo, hi, macros)
+    for end in range(len(words), 0, -1):
+        for span in (4, 3, 2, 1):
+            chunk = "".join(words[end - span:end]) if span <= end else ""
+            # (one short word alone matches too easily, unless it is the whole selection)
+            if len(chunk) < 3 or (span == 1 and len(words) > 1 and len(chunk) < 6):
+                continue
+            hits = [m.start() for m in re.finditer(re.escape(chunk), key)]
+            if hits:
+                best = min(hits, key=lambda h: abs(bisect.bisect_right(starts, at[h]) - line))
+                return token_end(raw, at[best + len(chunk) - 1] + 1), len(words) - end, span
+    return None
+
+
+def note_site(raw, line, selection, macros=None):
     """(index, dropped): where in raw a note on the selected PDF text goes, given the line SyncTeX
-    put the selection's end on: after the token where the selection's last words end. Trailing
-    words not found in the source (math, references) are dropped (dropped counts them); index is
-    None if none are found."""
-    words = [k for k in map(plain_key, selection.split()) if k]
-    starts = [0] + [m.end() for m in re.finditer("\n", raw)]
-    line = min(max(line, 1), len(starts))
-    for radius in (3, 12, 40):  # SyncTeX's line is usually right; look further only if need be
-        lo = starts[max(0, line - 1 - radius)]
-        hi = starts[line + radius] if line + radius < len(starts) else len(raw)
-        key, at = source_letters(raw, lo, hi)
-        for end in range(len(words), 0, -1):
-            for span in (4, 3, 2, 1):
-                chunk = "".join(words[end - span:end]) if span <= end else ""
-                # (one short word alone matches too easily, unless it is the whole selection)
-                if len(chunk) < 3 or (span == 1 and len(words) > 1 and len(chunk) < 6):
-                    continue
-                hits = [m.start() for m in re.finditer(re.escape(chunk), key)]
-                if hits:
-                    best = min(hits, key=lambda h: abs(bisect.bisect_right(starts, at[h]) - line))
-                    return token_end(raw, at[best + len(chunk) - 1] + 1), len(words) - end
-    return None, 0
+    put the selection's end on: after the token where the selection's last words end (words_hit).
+    Trailing words not found in the source (math, references) are dropped (dropped counts them);
+    index is None if none are found. macros: macro_letters'."""
+    site = find_site([(None, raw, line)], selection, macros)
+    return (site[2], site[3]) if site else (None, 0)
+
+
+def caption_text(raw, line, starts):
+    """(start, end): the text (the indexes inside its braces) of the caption (\\caption, \\captionof, \\subcaption)
+    whose text ends on line or runs through it, with no other text on its first line or the line of its closing brace,
+    or None. SyncTeX puts a caption's words on that line: TeX typesets them from the argument it has read by then."""
+    text, found = blank_comments(raw), None
+    for m in CAPTION_RE.finditer(text):
+        i = m.end()
+        if m.group(1):  # (\captionof{type})
+            if not text.startswith("{", i):
+                continue
+            i = brace_group(text, i)[1]
+        i = SPACES_RE.match(text, i).end()
+        if text.startswith("[", i):  # (a short caption, for the list of figures)
+            depth = 0
+            for j in range(i, len(text)):
+                depth += {"{": 1, "}": -1}.get(text[j], 0)
+                if text[j] == "]" and depth == 0:
+                    break
+            i = SPACES_RE.match(text, j + 1).end()
+        if not text.startswith("{", i):
+            continue
+        end = brace_group(text, i)[1]
+        if not bisect.bisect_right(starts, i) <= line <= bisect.bisect_right(starts, end - 1):
+            continue
+        first, close = bisect.bisect_right(starts, m.start()), bisect.bisect_right(starts, end - 1)
+        before = source_letters(raw, starts[first - 1], m.start())[0]  # (no other text on the caption's lines)
+        after = source_letters(raw, end, starts[close] if close < len(starts) else len(raw))[0]
+        if not before and not after:
+            found = (i + 1, end - 1)
+    return found
+
+
+def caption_site(raw, line, starts, words, macros=None):
+    """(index, dropped, lead) for a selection in a caption that starts with its label (Table 1, Fig. 2:), which the
+    class typesets and the source lacks: after the words that follow the label, in the caption's text; for a
+    selection of the label alone, at the start of the text (lead: the note goes before it). None otherwise."""
+    cap = caption_text(raw, line, starts)
+    if not cap or len(words) < 2 or not words[0].isalpha() or not LABEL_NUMBER_RE.fullmatch(words[1]):
+        return None
+    if words[2:]:
+        hit = words_hit(raw, *cap, line, starts, words[2:], macros)
+        return hit and (hit[0], hit[1], False)
+    return SPACES_RE.match(blank_comments(raw), cap[0], cap[1]).end(), 0, True
+
+
+def find_site(sources, selection, macros=None, included=None):
+    """Where a note on the selected PDF text goes: (key, raw, index, dropped, lead), or None if none of the words are
+    found. sources: [(key, raw, line)], the source lines the selection's end may be on, the likeliest first
+    (synctex.nearby_sources); a key names one source (its path, say). macros: macro_letters'.
+
+    First, in a caption that ends on the first source's line or runs through it (caption_text), as SyncTeX puts all of
+    a caption's words on the line of its closing brace: in its text alone, then for a selection that starts with the
+    caption's label, which the class typesets and the source lacks (caption_site; lead: the note goes before the
+    caption's text). Then radius by radius (RADII), the first at which a source's lines around its line (or its
+    caption) hold the words (words_hit) wins, the first such source in order; a source but the first counts only
+    within RADII[0] lines, with none of the words dropped and two or more matched (or a one-word selection). Last, the files that an \\input or \\include within RADII[0]
+    lines of a source's line reads: included(key, raw, lo, hi) gives their [(key, raw)] for such commands in raw[lo:hi]."""
+    words = selection_words(selection)
+    sources = [(key, raw, starts, min(max(line, 1), len(starts)))
+               for key, raw, line in sources for starts in (line_starts(raw),)]
+
+    def first_of(hits):
+        """find_site's answer for the first good one of hits, [(rank, key, raw, words_hit's)], or None."""
+        for rank, key, raw, hit in hits:
+            if hit and (rank == 0 or not hit[1] and hit[2] >= min(2, len(words))):
+                return key, raw, hit[0], hit[1], False
+        return None
+
+    caps = [caption_text(raw, line, starts) for key, raw, starts, line in sources]
+    if sources and caps[0]:
+        key, raw, starts, line = sources[0]
+        if site := first_of([(0, key, raw, words_hit(raw, *caps[0], line, starts, words, macros))]):
+            return site
+        if site := caption_site(raw, line, starts, words, macros):
+            return key, raw, *site
+    spans = [(min(bisect.bisect_right(starts, cap[0]), line), max(bisect.bisect_right(starts, cap[1]), line)) if cap
+             else (line, line) for (key, raw, starts, line), cap in zip(sources, caps)]
+    for radius in RADII:
+        if site := first_of([(rank, key, raw, words_hit(raw, *around(starts, *spans[rank], radius, len(raw)), line, starts,
+                                                       words, macros))
+                            for rank, (key, raw, starts, line) in enumerate(sources) if rank == 0 or radius == RADII[0]]):
+            return site
+    for key, raw, starts, line in sources if included else ():
+        for child, text in included(key, raw, *around(starts, line, line, RADII[0], len(raw))):
+            if hit := words_hit(text, 0, len(text), 1, line_starts(text), words, macros):
+                return child, text, hit[0], hit[1], False
+    return None
 
 
 def enclosing_group(text, lo, pos):
@@ -231,10 +382,12 @@ def note_request(server, req, user):
         if coauthor and action in ("edit", "delete") and macro != user["macro"]:
             return 403, {"error": "you can edit or delete only your own notes"}
         if action == "add":
-            found = inverse_search(root, pdf, int(req["page"]), float(req["x"]), float(req["y"]), bool(req.get("clean")))
+            spot = int(req["page"]), float(req["x"]), float(req["y"]), bool(req.get("clean"))
+            found = inverse_search(root, pdf, *spot)
             if isinstance(found[0], int):
                 return found[0], {"error": found[1]}
             src, line = found
+            near = nearby_sources(root, pdf, *spot, found)
         elif action in ("edit", "resolve", "reply", "delete"):
             src, line = os.path.join(root, req["source"]), int(req["line"])
             if action in ("resolve", "reply") and req["who"] not in kinds:
@@ -247,6 +400,9 @@ def note_request(server, req, user):
         rel = os.path.relpath(src, real_root)  # (as the editor and the Files tab name it, for the daily budget and commits)
         if src not in files:
             return 403, {"error": f"{asked} is not one of the paper's .tex files"}
+        if action == "add":  # (the lines to try, each file as checked here: never resolved again)
+            order = [(src, line) if spot == found else (real, spot[1]) for spot in near
+                     for real in (os.path.realpath(spot[0]),) if spot == found or real in files]
         with NOTE_LOCK:
             if paused(server):
                 return updating()
@@ -263,7 +419,12 @@ def note_request(server, req, user):
 
             try:
                 if action == "add":
-                    result = add_note(src, rel, raw, line, macro, kinds[macro], req, list(kinds), write)
+                    result = add_site(root, files, (src, raw, line), order, req)
+                    if result[0] != 200:
+                        return result
+                    src, raw, site = result[1]
+                    rel = os.path.relpath(src, real_root)  # (the file the note goes in: write's, the budget's and the commit's)
+                    result = add_note(src, rel, raw, site, macro, kinds[macro], req, list(kinds), write)
                 else:
                     hidden_guard = None
                     if coauthor and not at_least(user, "editor"):
@@ -300,23 +461,55 @@ def note_request(server, req, user):
         return 413, {"error": f"the source file would grow past {EDITABLE_SIZE // 1_000_000} MB, which the editor no longer opens"}
 
 
-def add_note(src, rel, raw, line, macro, author, req, note_macros, write=write_source):
-    """Write \\<macro>{text} after the selected words near line of raw (the text of src), with write (note_request's:
-    within what the user may write)."""
+def add_site(root, files, found, order, req):
+    """Where a new note goes, for note_request: (200, (path, raw, (index, dropped, lead))) with the text of the file it
+    goes in, or (status, error). found: (path, raw, line), inverse_search's answer (its real path) and its file's text;
+    order: the source lines to try, found's among them (synctex.nearby_sources), each a real path that note_request
+    checked; files: the paper's .tex files, {real path: path}. The note's text is checked first (400 for one pdflatex
+    can't set, or none; 413 past NOTE_LIMIT)."""
     typed = unicodedata.normalize("NFC", str(req["text"]))
     if error := untypesettable(typed):
         return 400, {"error": error}
-    text = escape_note(typed)
-    if not text:
+    if not (text := escape_note(typed)):
         return 400, {"error": "empty note"}
     if error := too_long(text):
         return 413, {"error": error}
-    pos, dropped = note_site(raw, line, str(req.get("selection", "")))
-    if pos is None:
-        return 422, {"error": f"couldn't find the selected words near {rel}:{line}; select a few words of plain text"}
-    site, protected = safe_site(raw, pos, note_macros)
-    write(src, raw, raw[:site] + f" \\{macro}{{{text}}}" + raw[site:])
-    return 200, {"source": rel, "line": raw.count("\n", 0, site) + 1, "author": author, "protected": protected,
+    texts = {found[0]: found[1]}
+
+    def text_of(path):
+        if path not in texts:
+            try:
+                texts[path] = read_source(path) if path in files else None
+            except (OSError, UnicodeDecodeError, SourceChanged):
+                texts[path] = None
+        return texts[path]
+
+    def included(path, raw, lo, hi):  # (the paper's .tex files that \input or \include in raw[lo:hi] read)
+        for m in INPUT_RE.finditer(blank_comments(raw), lo, hi):
+            name = os.path.join(root, m.group(1).strip())
+            child = next((p for p in map(os.path.realpath, (name, name + ".tex")) if p in files and p != path), None)
+            if child and text_of(child) is not None:
+                yield child, texts[child]
+
+    sources = [(path, text_of(path), n) for path, n in dict.fromkeys(order) if text_of(path) is not None]
+    macros = macro_letters(project_macros(root, fls_file(root, req["pdf"])))
+    site = find_site(sources, str(req.get("selection", "")), macros, included)
+    if site is None:
+        rel = os.path.relpath(found[0], root)
+        return 422, {"error": f"couldn't find the selected words near {rel}:{found[2]}; select a few words of plain text"}
+    return 200, (site[0], site[1], site[2:])
+
+
+def add_note(src, rel, raw, site, macro, author, req, note_macros, write=write_source):
+    """Write \\<macro>{text} at site, add_site's (index, dropped, lead), in raw (the text of src): after the selected
+    words, or before the caption text that follows a selected label (lead), or where safe_site moves it; with write
+    (note_request's: within what the user may write)."""
+    pos, dropped, lead = site
+    text = escape_note(unicodedata.normalize("NFC", str(req["text"])))  # (add_site checked it)
+    at, protected = safe_site(raw, pos, note_macros)
+    note = f"\\{macro}{{{text}}}"
+    write(src, raw, raw[:at] + (f"{note} " if lead and at == pos else f" {note}") + raw[at:])
+    return 200, {"source": rel, "line": raw.count("\n", 0, at) + 1, "author": author, "protected": protected,
                  "dropped": dropped, "macro": macro, "tex": text}
 
 

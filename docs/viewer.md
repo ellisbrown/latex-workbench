@@ -179,7 +179,10 @@ rather than as typed: curly quotes, dashes, and simple math (`$\alpha$` as α).
 - **Writing a note.** Pick who you are in Comment as… (in a shared preview,
   you comment as yourself), select text in the PDF, and press 💬 or `c`. Your
   note goes into the source right after the selected words, and the rebuild
-  shows it. Typed text is escaped, so `%`, `&` and `_` are safe; characters
+  shows it. Words in captions and table cells are found too, as are words
+  that the paper's own macros print (`\newcommand{\method}{FooNet}`).
+  Select a table's or figure's label (Table 1) to put the note at the start of
+  its caption. Typed text is escaped, so `%`, `&` and `_` are safe; characters
   pdflatex can't set (✓, →, emoji) are refused, and so is a note, reply or
   reason longer than 2,000 characters as written into the source (where `\`
   takes 16).

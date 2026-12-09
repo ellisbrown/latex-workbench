@@ -574,22 +574,41 @@ def line_at(synctex_gz, page, x, y):
     without a line, while the boxes around it carry the \\includegraphics line. The tightest box with a line around the
     point (the innermost of equal ones), else the nearest record with a line; None without one. (As lattice's
     records.rs source_at finds it.)"""
+    return next(iter(lines_near(synctex_gz, page, x, y)), None)
+
+
+TEXT_ABOVE, TEXT_BELOW = 7.0, 2.0  # (PDF points: the line of text around the baseline a glue, kern or math record is on)
+
+
+def lines_near(synctex_gz, page, x, y, limit=1, text=False, reach=(1.0, 1.0)):
+    """The source lines (input path, line) that SyncTeX recorded around a point of a page (PDF points from the
+    top-left, as SyncTeX records it), best first, at most limit: as line_at ranks them, by the distance from the point
+    to each record, then the record's size, then the innermost; each line by its best record. With text, the lines of
+    the text around the point: only records within reach (across, up or down) points of it, and no vertical boxes (a float's or a page's,
+    whose line is where TeX finished them) or bare points (which a box without glue can get from the line where TeX
+    shipped the page out); a record of a spot on a baseline (glue, a kern, math) stands for the line of text it is in,
+    TEXT_ABOVE over the baseline to TEXT_BELOW under it."""
     inputs, nodes = page_nodes(synctex_gz, page)
-    best, depth = None, 0
-    for node in nodes:
+    ranks, depth = {}, 0
+    for i, node in enumerate(nodes):
         if len(node) == 1:
             depth -= 1
             continue
         kind, tag, line = node[:3]
         depth += kind in "(["
-        if not line or tag not in inputs:
+        if not line or tag not in inputs or text and kind in "[vx":
             continue
         left, top, right, bottom = (c * PT for c in box_extent(node[3:]))
-        far = max(left - x, 0, x - right) ** 2 + max(top - y, 0, y - bottom) ** 2
-        rank = (far, (right - left) * (bottom - top), -depth)
-        if best is None or rank < best[0]:
-            best = rank, tag, line
-    return best and (inputs[best[1]], best[2])
+        if text and kind in "gk$":
+            top, bottom = top - TEXT_ABOVE, bottom + TEXT_BELOW
+        across, down = max(left - x, 0, x - right), max(top - y, 0, y - bottom)
+        if text and (across > reach[0] or down > reach[1]):
+            continue
+        far = across ** 2 + down ** 2
+        rank, at = (far, (right - left) * (bottom - top), -depth, i), (inputs[tag], line)  # (i: the first of equals)
+        if at not in ranks or rank < ranks[at]:
+            ranks[at] = rank
+    return sorted(ranks, key=ranks.get)[:limit]
 
 
 def contain(box, extent):
@@ -799,3 +818,25 @@ def inverse_search(paper_root, name, page, x, y, clean, bib=False, look_up=None)
     if within(src, os.path.join(paper_root, config.BUILD)):  # generated, e.g. the table of contents
         return 404, f"generated text ({os.path.basename(src)}); no source line"
     return src, line
+
+
+REACH = 72  # (PDF points: how near the point, in its line of text, the line synctex edit answers has text of its own)
+
+
+def nearby_sources(paper_root, name, page, x, y, clean, found, limit=4):
+    """The source lines (path, line) where the text at a PDF position may come from, in the order to try them:
+    found, inverse_search's answer, then the lines of the text that holds the point (lines_near, best first), up to
+    limit more, none generated in the build folder. found comes last when no record of its own line has text in the
+    point's line of text within REACH points of it: synctex edit can answer a box around the text (in a table cell without glue, the page's,
+    whose line is where TeX broke the page). x, y and clean as synctex_input takes them; [found] without a SyncTeX
+    file."""
+    synctex_gz = shown_synctex(paper_root, name, clean)
+    if not os.path.isfile(synctex_gz):
+        return [found]
+    x, y = as_recorded(page_turns(synctex_gz).get(page), x, y)
+    at = lambda path, line: (os.path.normpath(os.path.join(paper_root, path)), line)  # (as recorded: maybe relative)
+    build = os.path.join(paper_root, config.BUILD)
+    near = [at(*spot) for spot in lines_near(synctex_gz, page, x, y, limit + 4, text=True)]
+    near = [spot for spot in near if not within(spot[0], build) and spot != at(*found)][:limit]
+    texts = {at(*spot) for spot in lines_near(synctex_gz, page, x, y, 1 << 20, text=True, reach=(REACH, 0))}
+    return [found, *near] if at(*found) in texts or not near else [*near, found]

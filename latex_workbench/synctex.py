@@ -584,12 +584,18 @@ def lines_near(synctex_gz, page, x, y, limit=1, text=False, reach=(1.0, 1.0)):
     """The source lines (input path, line) that SyncTeX recorded around a point of a page (PDF points from the
     top-left, as SyncTeX records it), best first, at most limit: as line_at ranks them, by the distance from the point
     to each record, then the record's size, then the innermost; each line by its best record. With text, the lines of
-    the text around the point: only records within reach (across, up or down) points of it, and no vertical boxes (a float's or a page's,
-    whose line is where TeX finished them) or bare points (which a box without glue can get from the line where TeX
-    shipped the page out); a record of a spot on a baseline (glue, a kern, math) stands for the line of text it is in,
-    TEXT_ABOVE over the baseline to TEXT_BELOW under it."""
+    the text around the point: only records within reach (across, up or down) points of it (line_records)."""
+    return lines_within(line_records(synctex_gz, page, x, y, text), limit, reach if text else None)
+
+
+def line_records(synctex_gz, page, x, y, text=False):
+    """[(across, down, rank, (input path, line))] for each record with a line on a page, from one walk of them: how far
+    the point is from it across and up or down (PDF points), and its rank (lines_near's). With text, only those of text:
+    no vertical boxes (a float's or a page's, whose line is where TeX finished them) or bare points (which a box without
+    glue can get from the line where TeX shipped the page out); a record of a spot on a baseline (glue, a kern, math)
+    stands for the line of text it is in, TEXT_ABOVE over the baseline to TEXT_BELOW under it."""
     inputs, nodes = page_nodes(synctex_gz, page)
-    ranks, depth = {}, 0
+    records, depth = [], 0
     for i, node in enumerate(nodes):
         if len(node) == 1:
             depth -= 1
@@ -602,10 +608,18 @@ def lines_near(synctex_gz, page, x, y, limit=1, text=False, reach=(1.0, 1.0)):
         if text and kind in "gk$":
             top, bottom = top - TEXT_ABOVE, bottom + TEXT_BELOW
         across, down = max(left - x, 0, x - right), max(top - y, 0, y - bottom)
-        if text and (across > reach[0] or down > reach[1]):
+        rank = (across ** 2 + down ** 2, (right - left) * (bottom - top), -depth, i)  # (i: the first of equals)
+        records.append((across, down, rank, (inputs[tag], line)))
+    return records
+
+
+def lines_within(records, limit=None, reach=None):
+    """The lines of records (line_records'), each by its best record, best first, at most limit; with reach, only
+    records within reach (across, up or down) points of the point."""
+    ranks = {}
+    for across, down, rank, at in records:
+        if reach and (across > reach[0] or down > reach[1]):
             continue
-        far = across ** 2 + down ** 2
-        rank, at = (far, (right - left) * (bottom - top), -depth, i), (inputs[tag], line)  # (i: the first of equals)
         if at not in ranks or rank < ranks[at]:
             ranks[at] = rank
     return sorted(ranks, key=ranks.get)[:limit]
@@ -769,13 +783,14 @@ def line_points(synctex_gz, turns):
     return points
 
 
-def synctex_input(paper_root, name, page, x, y, clean):
+def synctex_input(paper_root, name, page, x, y, clean, synctex_gz=None):
     """PDF position -> (the input file as SyncTeX recorded it, line), or (status, message) when there
     is none. name: the published PDF; x, y in PDF points from the page's top-left (on the page as
-    stored: page_turns); clean for a position in the notes-free PDF."""
+    stored: page_turns); clean for a position in the notes-free PDF. synctex_gz: the SyncTeX file to read, if
+    already picked (shown_synctex)."""
     if not name.endswith(".pdf") or os.path.basename(name) != name:
         return 400, "bad file"
-    synctex_gz = shown_synctex(paper_root, name, clean)  # (the notes-free PDF itself moves to build/)
+    synctex_gz = synctex_gz or shown_synctex(paper_root, name, clean)  # (the notes-free PDF itself moves to build/)
     pdf = synctex_gz[:-len(".synctex.gz")] + ".pdf"
     if not os.path.isfile(synctex_gz):
         return 404, f"no {os.path.relpath((clean_file if clean else job_file)(paper_root, name, '.pdf'), paper_root)} yet"
@@ -805,11 +820,11 @@ def bib_source(paper_root, bbl, line):
     return found and (os.path.join(paper_root, found[0]), found[1])
 
 
-def inverse_search(paper_root, name, page, x, y, clean, bib=False, look_up=None):
-    """PDF position -> (source path, line), or (status, message) when there is none (synctex_input, or look_up given
-    (name, page, x, y, clean): the viewer's, cached). With bib, an entry of the bibliography goes to its .bib entry
-    (bib_source), not the .bbl that the build wrote."""
-    found = (look_up or (lambda *spot: synctex_input(paper_root, *spot)))(name, page, x, y, clean)
+def inverse_search(paper_root, name, page, x, y, clean, bib=False, look_up=None, synctex_gz=None):
+    """PDF position -> (source path, line), or (status, message) when there is none (synctex_input, of synctex_gz if
+    given, or look_up given (name, page, x, y, clean): the viewer's, cached). With bib, an entry of the bibliography
+    goes to its .bib entry (bib_source), not the .bbl that the build wrote."""
+    found = (look_up or (lambda *spot: synctex_input(paper_root, *spot, synctex_gz)))(name, page, x, y, clean)
     if isinstance(found[0], int):
         return found
     src, line = found
@@ -823,20 +838,34 @@ def inverse_search(paper_root, name, page, x, y, clean, bib=False, look_up=None)
 REACH = 72  # (PDF points: how near the point, in its line of text, the line synctex edit answers has text of its own)
 
 
-def nearby_sources(paper_root, name, page, x, y, clean, found, limit=4):
+def nearby_sources(paper_root, name, page, x, y, clean, found, limit=4, synctex_gz=None):
     """The source lines (path, line) where the text at a PDF position may come from, in the order to try them:
     found, inverse_search's answer, then the lines of the text that holds the point (lines_near, best first), up to
     limit more, none generated in the build folder. found comes last when no record of its own line has text in the
-    point's line of text within REACH points of it: synctex edit can answer a box around the text (in a table cell without glue, the page's,
-    whose line is where TeX broke the page). x, y and clean as synctex_input takes them; [found] without a SyncTeX
-    file."""
-    synctex_gz = shown_synctex(paper_root, name, clean)
+    point's line of text within REACH points of it: synctex edit can answer a box around the text (in a table cell
+    without glue, the page's, whose line is where TeX broke the page). x, y and clean as synctex_input takes them, and
+    synctex_gz, the SyncTeX file found came from (shown_synctex's by default); [found] without one."""
+    synctex_gz = synctex_gz or shown_synctex(paper_root, name, clean)
     if not os.path.isfile(synctex_gz):
         return [found]
     x, y = as_recorded(page_turns(synctex_gz).get(page), x, y)
     at = lambda path, line: (os.path.normpath(os.path.join(paper_root, path)), line)  # (as recorded: maybe relative)
     build = os.path.join(paper_root, config.BUILD)
-    near = [at(*spot) for spot in lines_near(synctex_gz, page, x, y, limit + 4, text=True)]
-    near = [spot for spot in near if not within(spot[0], build) and spot != at(*found)][:limit]
-    texts = {at(*spot) for spot in lines_near(synctex_gz, page, x, y, 1 << 20, text=True, reach=(REACH, 0))}
+    records = line_records(synctex_gz, page, x, y, text=True)  # (one walk of the page's records, for both)
+    near = [spot for spot in (at(*spot) for spot in lines_within(records, reach=(1.0, 1.0)))
+            if not within(spot[0], build) and spot != at(*found)][:limit]  # (the generated ones dropped first)
+    texts = {at(*spot) for spot in lines_within(records, reach=(REACH, 0))}
     return [found, *near] if at(*found) in texts or not near else [*near, found]
+
+
+def note_sources(paper_root, name, page, x, y, clean, limit=4):
+    """For a note at a PDF position: (inverse_search's answer, nearby_sources' lines), both from one SyncTeX file,
+    picked once (a build published between the two would mix two builds' lines); with only the answer among the lines
+    if that file changed meanwhile. ((status, message), None) without an answer."""
+    synctex_gz = shown_synctex(paper_root, name, clean)
+    before = version(synctex_gz)
+    found = inverse_search(paper_root, name, page, x, y, clean, synctex_gz=synctex_gz)
+    if isinstance(found[0], int):
+        return found, None
+    near = nearby_sources(paper_root, name, page, x, y, clean, found, limit, synctex_gz)
+    return found, near if version(synctex_gz) == before else [found]

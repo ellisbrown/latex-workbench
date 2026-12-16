@@ -71,7 +71,7 @@ def run_unit_checks():
     for check in (layout_checks, matching_checks, confinement_checks, build_link_checks, build_folder_checks, shared_build_checks, shutdown_tool_checks, shown_notes_checks, stale_source_checks, bounds_checks, failed_export_checks,
                   waiting_download_checks, tool_timeout_checks, runner_checks, settings_checks, local_mode_checks, guard_checks, open_request_checks, standby_snapshot_checks, parent_watch_checks, timing_checks,
                   code_updated_checks, static_file_checks, source_swap_checks, forward_cache_checks, forward_script_checks, link_checks, completion_checks, assets_checks, search_checks, logs_checks, presence_checks, word_column_checks, venue_checks, diff_retry_checks,
-                  arxiv_strip_checks, graphics_synctex_checks, note_site_checks, turned_page_checks, shown_synctex_checks, baseline_failure_checks, connection_cap_checks,
+                  arxiv_strip_checks, graphics_synctex_checks, note_site_checks, project_macro_checks, turned_page_checks, shown_synctex_checks, baseline_failure_checks, connection_cap_checks,
                   header_deadline_checks, tex_text_checks, note_display_checks, failed_answer_checks, missing_source_checks, in_flight_checks, note_limit_checks, perf_checks, bib_checks, files_checks, history_checks, agent_checks,
                   notes_checks):
         check()
@@ -1284,11 +1284,18 @@ g1,14:{sp(100)},{sp(240)}:{sp(4)}
 ]
 }}1
 """
+# The same table's label cell under nine generated lines' small boxes (build/gen.tex, as a table of contents' entries
+# are), all nearer the point than the cell's.
+NOTE_SYNCTEX_GENERATED = NOTE_SYNCTEX.replace("Input:3:/paper/tables/body.tex\n", "Input:3:/paper/tables/body.tex\nInput:4:build/gen.tex\n") \
+    .replace("(3,6:", "".join(f"(4,{n}:{sp(99)},{sp(181)}:{sp(2)},{sp(2)},{sp(0)}\n)\n" for n in range(1, 10)) + "(3,6:")
 NOTE_SETUP = "".join(f"Line {n} of the setup.\n" for n in range(1, 13)) + "Kilo lima stays here.\n\n" + \
     "".join(f"Line {n} of the setup.\n" for n in range(15, 19)) + "Its conditioning comes from the backbone.\n"
 NOTE_TABLE = ("\\begin{table}[t]\n\\centering\n\\caption{\n    \\textbf{Alpha bravo charlie delta.}\n"
               "    Echo foxtrot \\method golf hotel.\n% a comment line\n% another\n% third\n}\n\\label{tab:x}\n"
               "\\input{tables/body}\n\\end{table}\nThe prose after it says echo foxtrot \\method golf too.\n")
+NOTE_DEFINITION = ("\\newcommand{\\abstracttext}{\n" + "Filler words.\n" * 5 + "Kilo lima mike.\n}\n" + "Text.\n" * 3 +
+                   "We say \\abstracttext here.\n")
+NOTE_FIGURE = "\\begin{figure}\n\\centering\n\\caption{\n  Results per round.\n}\n\\end{figure}\n"
 NOTE_BODY = ("\\begin{tabular}{lcc}\n\\toprule\n & Alpha & Beta \\\\\n\\midrule\nCapacity & None & Before mike \\\\\n"
              "Conditioning & Hidden states & Queries \\\\\n\\bottomrule\n\\end{tabular}\n")
 
@@ -1300,7 +1307,7 @@ def note_site_checks():
     the paper's macros count as the text they typeset; a caption's label (Table 1), which the source lacks, takes the
     note to the start of the caption's text; and a file that an \\input on the line reads is searched too. A citation's
     optional arguments stay whole."""
-    from latex_workbench import note_writer, synctex
+    from latex_workbench import config, note_writer, synctex
     with tempfile.TemporaryDirectory(prefix="latex-workbench-check-") as tmp:
         synctex_gz = os.path.join(tmp, "main-live.synctex.gz")
         with gzip.open(synctex_gz, "wt") as f:
@@ -1318,11 +1325,48 @@ def note_site_checks():
                 strong != [("/paper/tables/body.tex", 6), ("/paper/tables/body.tex", 7)]:
             fail(f"the lines to try for a note: synctex edit's answer last when its line has no text near the point (the"
                  f" page's box), first otherwise: {weak}; {strong}")
-    macros = note_writer.macro_letters({"method": "FooNet\\xspace", "empty": "\\relax", "both": "\\method{} too",
-                                        "gap": "\\phantom{\\method}"})
-    if macros != {"method": "foonet", "both": "foonettoo"}:
-        fail(f"macro_letters: {macros}")
+        generated = os.path.join(tmp, "generated.synctex.gz")
+        with gzip.open(generated, "wt") as f:
+            f.write(NOTE_SYNCTEX_GENERATED)
+        got = synctex.nearby_sources(tmp, "main.pdf", 1, 100, 180, False, ("/paper/setup.tex", 14), synctex_gz=generated)
+        if got != [("/paper/tables/body.tex", 6), ("/paper/tables/body.tex", 7), ("/paper/setup.tex", 14)]:
+            fail(f"the lines to try for a note under nine generated lines nearer the point (dropped before the first few are"
+                 f" kept): {got}")
+        shown, picks, seen = os.path.join(tmp, "build", "main-live.synctex.gz"), [], []
+        other = os.path.join(tmp, "other.synctex.gz")  # (another build's: the row's line is 9 there)
+        with gzip.open(other, "wt") as f:
+            f.write(NOTE_SYNCTEX.replace("(3,7:", "(3,9:"))
+
+        def pick(*args):  # (the shown SyncTeX file: the build's, then another's, as if a build were published meanwhile)
+            picks.append(args)
+            return shown if len(picks) == 1 else other
+
+        def edit(root, name, page, x, y, clean, synctex_gz=None, touch=False):  # (synctex edit, on synctex_gz)
+            seen.append(synctex_gz)
+            if touch:
+                os.utime(synctex_gz, ns=(time.time_ns(), time.time_ns() + 10**9))
+            return "/paper/tables/body.tex", 6
+
+        with patched(synctex, shown_synctex=pick, synctex_input=edit):
+            one, picked = synctex.note_sources(tmp, "main.pdf", 1, 100, 180, False), len(picks)
+        picks.clear()
+        with patched(synctex, shown_synctex=pick, synctex_input=lambda *args: edit(*args, touch=True)):
+            changed = synctex.note_sources(tmp, "main.pdf", 1, 100, 180, False)
+        found = ("/paper/tables/body.tex", 6)
+        if picked != 1 or len(picks) != 1 or seen != [shown, shown] or one != (found, [found, ("/paper/tables/body.tex", 7)]) \
+                or changed != (found, [found]):
+            fail(f"a note's lines, from one SyncTeX file (picked {picked} and {len(picks)} times; that synctex edit read:"
+                 f" {seen}): {one}; once it changed meanwhile, synctex edit's answer alone: {changed}")
+    bodies = {"method": "FooNet\\xspace", "empty": "\\relax", "both": "\\method{} too", "gap": "\\phantom{\\method}"}
+    macros = note_writer.MacroText(bodies)
+    if (got := {name: macros.letters(name) for name in (*bodies, "other")}) != \
+            {"method": "foonet", "empty": "", "both": "foonettoo", "gap": "", "other": None}:
+        fail(f"the letters that the paper's macros typeset (MacroText): {got}")
     table, body = ("tab", NOTE_TABLE, 9), ("body", NOTE_BODY, 6)
+
+    bodies.update(distractor="Blue", target="Alpha Bravo")
+    bodies["abstracttext"] = NOTE_DEFINITION[NOTE_DEFINITION.index("{\n") + 2:NOTE_DEFINITION.index("\n}")]
+    macros = note_writer.MacroText(bodies)
 
     def site(sources, selection, included=None):
         found = note_writer.find_site(sources, selection, macros, included)
@@ -1348,14 +1392,89 @@ def note_site_checks():
          ("prose", " in the prose.\n", 0, False)),
         ([("prose", "The prose says kilo lima mike. \\caption{\n  Kilo lima mike again.\n}\n", 1)], "kilo lima mike",
          ("prose", " \\caption{\n  Kil", 0, False)),
+        # (all of the words in a later source beat some of them in the first; only the first's count with some)
         ([("prose", "The charlie golf in \\cref{x}.\n", 1), ("cap", "\\caption{\n  The charlie golf in Table 1.\n}\n", 3)],
+         "charlie golf in Table 1", ("cap", "\n}\n", 0, False)),
+        ([("prose", "The charlie golf in \\cref{x}.\n", 1), ("cap", "\\caption{\n  The charlie golf in Table 2.\n}\n", 3)],
          "charlie golf in Table 1", ("prose", " \\cref{x}.\n", 2, False)),
+        ([("prose", "Kilo lima in \\cref{x}.\n" + "Filler.\n" * 9 + "Kilo lima in Table 1 too.\n", 1)], "Kilo lima in Table 1",
+         ("prose", " too.\n", 0, False)),
+        # (a caption's label: its float's word and a number, and none for \caption* or a subfigure's caption)
+        ([("fig", NOTE_FIGURE, 4)], "Figure 2", ("fig", "Results per roun", 0, True)),
+        ([("fig", NOTE_FIGURE, 4)], "Fig. 2: Results per", ("fig", " round.\n}\n\\end{f", 0, False)),
+        ([("fig", NOTE_FIGURE, 4)], "Round 2", None),
+        ([("fig", NOTE_FIGURE, 4)], "Table 2", None),
+        ([("fig", NOTE_FIGURE.replace("caption", "caption*"), 4)], "Figure 2", None),
+        ([("fig", NOTE_FIGURE.replace("\\caption", "\\begin{subfigure}{.5\\linewidth}\\caption"), 4)], "Figure 2", None),
+        ([("cap", "\\caption{\n  Results per round.\n}\n", 3)], "Tab. 4", ("cap", "Results per roun", 0, True)),
+        ([("cap", "\\caption{\n  Results per round.\n}\n", 3)], "Round 4", None),
+        ([("alg", "\\begin{algorithm}[t]\n\\caption{Training loop.}\n\\end{algorithm}\n", 2)], "Algorithm 1",
+         ("alg", "Training loop.}\n", 0, True)),
+        # (a definition is not typeset where it is: neither the name it defines nor its body)
+        ([("defs", "\\newcommand{\\method} {FooNet}\n\\def \\other{FooNet}\\let\\x\\method\nOurs, \\method, wins.\n", 1)],
+         "FooNet", ("defs", " wins.\n", 0, False)),
+        ([("defs", "\\renewcommand*{\\method}[1][x]{FooNet}\\NewDocumentCommand{\\y}{m}{FooNet #1}\nOurs, FooNet, wins.\n", 1)],
+         "FooNet", ("defs", " wins.\n", 0, False)),
+        ([("defs", "\\newcommand{\\method}% what it is\n{FooNet with more}\nOurs, \\method, wins.\n", 3)], "FooNet",
+         ("defs", " wins.\n", 0, False)),
+        ([("defs", NOTE_DEFINITION, 9)], "Kilo lima mike", ("defs", " here.\n", 0, False)),  # (a stretch that would start in one)
+        ([("defs", "Word\\newcommand{\\method} {FooNet}\n", 1)], "Word", ("defs", "\\newcommand{\\met", 0, False)),
+        # (the place with all of the words, or the most of them; the source's own letters first, then the macros')
+        ([("first", "Gamma delta here.\n", 1), ("later", "Alpha beta gamma delta there.\n", 1)], "Alpha beta gamma delta",
+         ("later", " there.\n", 0, False)),
+        ([("near", "We use \\method every day.\n" + "Filler.\n" * 20 + "FooNet is literal here.\n", 1)], "FooNet",
+         ("near", " every day.\nFill", 0, False)),
+        ([("near", "We use \\method every day.\nFooNet is also literal here.\n", 1)], "FooNet", ("near", " every day.\nFooN", 0, False)),
+        # (never in a definition: a caption's label in a macro's body, nor one whose option runs on; nor onto a broken option)
+        ([("defs", "\\newcommand{\\fig}{\\begin{figure}\n\\caption{\n  Results.\n}\n\\end{figure}}\n", 4)], "Figure 1", None),
+        ([("defs", "\\newcommand{\\method}[1][" + "x" * 1100 + "]{FooNet body}\n", 1)], "FooNet body", None),
+        ([("cite", "Word\\cite[x\n", 1)], "Word", ("cite", "\\cite[x\n", 0, False)),
+        ([("esc", "\\newcommand{\\dummy}[1][{\\{}]{#1}\nAlpha bravo here.\n", 2)], "Alpha bravo", ("esc", " here.\n", 0, False)),
+        ([("esc", "\\newcommand{\\dummy}[1][a\\]b]{#1}\nAlpha bravo here.\n", 2)], "Alpha bravo", ("esc", " here.\n", 0, False)),
+        ([("long", "\\newcommand{\\dummy}[1][" + "x" * 1100 + "]{#1}\nAlpha bravo here.\n", 2)], "Alpha bravo",
+         ("long", " here.\n", 0, False)),
+        ([("verb", "Type \\verb|\\def\\example| here.\nAlpha bravo here.\n", 2)], "Alpha bravo", ("verb", " here.\n", 0, False)),
+        ([("comment", "\\def\\macro% example {\n{Replacement}\nAlpha bravo here.\n", 3)], "Alpha bravo", ("comment", " here.\n", 0, False)),
+        ([("verb", "\\begin{verbatim}\n\\def\\x\nAlpha bravo there.\n\\end{verbatim}\nAlpha bravo here.\n", 3)], "Alpha bravo",
+         ("verb", " here.\n", 0, False)),
+        # (the source's own letters across a command that is a macro: its letters count)
+        ([("over", "Alpha \\distractor Bravo. Later \\target.\n", 1)], "Alpha Bravo", ("over", "\n", 0, False)),
     ]
     wrong = [(selection, got, want) for sources, selection, want in cases if (got := site(sources, selection)) != want]
     rows = lambda key, raw, lo, hi: [("body", NOTE_BODY)] if "\\input{tables/body}" in raw[lo:hi] else []
     got = site([("parent", "Some text.\n\\input{tables/body}\nMore text.\n", 2)], "Hidden states", rows)
     if got != ("body", " & Queries \\\\\n\\b", 0, False):
         wrong.append(("Hidden states, through \\input", got, "in tables/body"))
+    got = site([("parent", "Some text.\n\\input{tables/body}\nMore text.\n", 2)], "Hidden xylophone", rows)
+    if got is not None:  # (an included file counts only with all of the words)
+        wrong.append(("Hidden xylophone, through \\input", got, None))
+    got = site([("parent", "Some Hidden text.\n\\input{tables/body}\nMore text.\n", 2)], "Hidden states", rows)
+    if got != ("body", " & Queries \\\\\n\\b", 0, False):  # (all of the words there beat some in the first source)
+        wrong.append(("Hidden states, through \\input, with Hidden in the parent", got, "in tables/body"))
+    reads = []
+
+    def many(key, raw, lo, hi):  # (an \input of many files: the last resort reads INCLUDED_FILES of them)
+        for n in range(20):
+            reads.append(n)
+            yield f"child{n}", "Zulu yankee x-ray.\n" * 10
+    if site([("parent", "\\input{a}\n", 1)], "Whiskey tango", many) is not None or set(reads) != set(range(note_writer.INCLUDED_FILES)):
+        wrong.append(("Whiskey tango, through \\input of 20 files", len(reads), f"{note_writer.INCLUDED_FILES} files read"))
+    named = note_writer.find_site([("fig", NOTE_FIGURE, 4)], "Abb. 2", note_writer.MacroText({"figurename": "Abb."}))
+    if not named or named[2:] != (NOTE_FIGURE.index("Results"), 0, True):
+        wrong.append(("Abb. 2, with \\renewcommand{\\figurename}{Abb.}", named, "at the caption's start"))
+    hidden = note_writer.MacroText({"setup": "\\def\\x{Hidden}Shown", "loop": "Ring \\loop", "deep": "\\loop"})
+    if (got := [hidden.letters(name) for name in ("setup", "loop", "deep")]) != ["shown", "ring", "ring"]:
+        wrong.append(("the letters of a macro that defines another, and of macros that use themselves", got, "shown, ring, ring"))
+    chain = note_writer.MacroText({**{name: "\\" + after for name, after in zip("abcdef", "bcdefg")}, "g": "Visible"})
+    if (got := [chain.letters("a"), chain.letters("f")]) != ["", "visible"]:  # (seven deep from a; f's, read cut short then)
+        wrong.append(("the letters of macros seven deep, then of the sixth", got, ["", "visible"]))
+    chain = note_writer.MacroText(chain.bodies)
+    if (got := [chain.letters("f"), chain.letters("a")]) != ["visible", ""]:  # (f's kept, but a still seven deep)
+        wrong.append(("the letters of the sixth macro, then of macros seven deep", got, ["visible", ""]))
+    marked = "Alpha bravo here.\n\\newcommand{\\method}{{Words \\eb{left as is}} More words.}\n"
+    with patched(config, PROTECTED_RE=re.compile(r"\\eb\{left as is\}")):
+        if (got := note_writer.safe_site(marked, marked.index(" here"), ["eb"])) != (marked.index(" here"), False):
+            wrong.append(("a note before a protected mark in a definition", got, "where it was, unprotected"))
     for phantom in ("Room for \\phantom{\\method} and then FooNet itself.\n", "Room for \\phantom\\method{} then FooNet itself.\n",
                     "\\settowidth{\\gap}{\\method}Room, then FooNet itself.\n", "Room for \\gap{} then FooNet itself.\n"):
         if note_writer.note_site(phantom, 1, "FooNet", macros) != (phantom.index(" itself"), 0):
@@ -1378,6 +1497,14 @@ def note_site_checks():
         status, found = note_writer.add_site(root, files, (src, NOTE_TABLE, 9), [(src, 9)], req)
         if status != 200 or found[0] != src or found[2][2] is not True:
             fail(f"add_site for a caption's label: {status} {found}")
+        calls, project_macros = [], note_writer.project_macros
+        with patched(note_writer, project_macros=lambda *args: calls.append(args) or project_macros(*args)):
+            plain = note_writer.add_site(root, files, (src, NOTE_TABLE, 9), [(src, 9)], {**req, "selection": "golf hotel"})
+            read = len(calls)
+            macro = note_writer.add_site(root, files, (src, NOTE_TABLE, 9), [(src, 9)], {**req, "selection": "foxtrot FooNet"})
+        if read or len(calls) != 1 or plain[0] != 200 or macro[0] != 200 or not NOTE_TABLE[macro[1][2][0]:].startswith(" golf hotel"):
+            fail(f"add_site reads the paper's macros only when the words aren't all in the source as written"
+                 f" ({read}, then {len(calls)} times): {plain}; {macro}")
         note_writer.add_note(src, "floats/tab.tex", NOTE_TABLE, found[2], "eb", "EB", req, ["eb"])
         if "\\caption{\n    \\eb{On the table} \\textbf{Alpha" not in read_text(src):
             fail(f"a note on a caption's label is not at the start of its text:\n{read_text(src)}")
@@ -1386,11 +1513,74 @@ def note_site_checks():
         status, found = note_writer.add_site(root, files, (main, read_text(main), 4), [(body, 6), (main, 4)], req)
         if status != 200 or found[0] != body:
             fail(f"add_site for a row label that SyncTeX puts on another file's line: {status} {found}")
-        status, found = note_writer.add_site(root, files, (src, read_text(src), 9), [(src, 9)], {**req, "selection": "Zulu yankee"})
-        if status != 422 or "floats/tab.tex:9" not in found.get("error", ""):
+        big, parent = os.path.join(root, "big.tex"), os.path.join(root, "parent.tex")
+        put(big, "Hotel india juliett.\n" + "x\n" * note_writer.INCLUDED_CHARS + "Kilo lima mike.\n")
+        put(parent, "Some text.\n\\input{big}\nMore text.\n")
+        both = {**files, big: "big.tex", parent: "parent.tex"}
+        start = note_writer.add_site(root, both, (parent, read_text(parent), 2), [(parent, 2)], {**req, "selection": "Hotel india juliett"})
+        end = note_writer.add_site(root, both, (parent, read_text(parent), 2), [(parent, 2)], {**req, "selection": "Kilo lima mike"})
+        huge = os.path.join(root, "huge.tex")  # (past INCLUDED_BYTES: not read)
+        put(huge, "Hotel india juliett.\n" + "x\n" * (note_writer.INCLUDED_BYTES // 2))
+        put(parent, "Some text.\n\\input{huge}\nMore text.\n")
+        past = note_writer.add_site(root, {**both, huge: "huge.tex"}, (parent, read_text(parent), 2), [(parent, 2)],
+                                    {**req, "selection": "Hotel india juliett"})
+        if start[0] != 200 or start[1][:2] != (big, read_text(big)) or end[0] != 422 or past[0] != 422:
+            fail(f"add_site through an \\input searches the start of the file (INCLUDED_CHARS), none past INCLUDED_BYTES:"
+                 f" {start[0]} {start[1][0] if start[0] == 200 else start[1]}; {end}; {past}")
+        alias = os.path.join(root, "build", "alias")  # (the paper root by another name: the message names the file in it)
+        os.symlink(root, alias)
+        status, found = note_writer.add_site(alias, files, (src, read_text(src), 9), [(src, 9)], {**req, "selection": "Zulu yankee"})
+        if status != 422 or "near floats/tab.tex:9;" not in found.get("error", ""):
             fail(f"add_site for words that are nowhere: {status} {found}")
-    ok("notes go after the selected words in a caption (SyncTeX's line is its closing brace), at its start for its label,"
-       " in a table cell that SyncTeX puts elsewhere, through the paper's macros and an \\input, and after a whole citation")
+    ok("notes go after the selected words in a caption (SyncTeX's line is its closing brace), at its start for its label"
+       " (its float's word and a number), in a table cell that SyncTeX puts elsewhere (generated lines left out), through"
+       " the paper's macros (read only if need be) and an \\input, after a whole citation, never in a definition; all of"
+       " the words in a later place beat some of them in the first; one SyncTeX file for a note's lines")
+
+
+def project_macro_checks():
+    """The paper's macros without arguments (latex.project_macros), as TeX defines them in its order (tex_order): a
+    \\providecommand only for a macro not defined yet, an explicit [0], \\def with a space, a redefinition with arguments
+    ending the macro's text (not one local to a group, nor a \\let), one in another's body or in \\iffalse not made, a file
+    not reached through
+    \\input adding only macros not defined yet. And the brace groups
+    found in one pass (latex.Braces), as brace_group finds each."""
+    from latex_workbench import latex
+    with tempfile.TemporaryDirectory(prefix="latex-workbench-check-") as tmp:
+        for name, text in (("main.tex", "\\documentclass{article}\n\\newcommand{\\aa}{Alpha}\\providecommand{\\aa}{Not alpha}\n"
+                                        "\\providecommand{\\bb}{Bravo}\\newcommand{\\cc}[0]{Charlie}\\def \\dd {Delta}\n"
+                                        "\\newcommand{\\ee}{Echo}\\renewcommand{\\ee}[1]{#1!}\\def\\ff#1{F#1}\\newcommand*\\gg{Golf}\n"
+                                        "\\newcommand{\\kk}{Kilo}\\def\\kk#1.{K}\\newcommand{\\ll}[1][x]{L}\n"
+                                        "\\def\\mm{Mike}\\def\\maker{\\renewcommand{\\mm}[1]{#1}}"
+                                        "\\newcommand{\\nn}{November}\\renewcommand{\\nn}[1][{]}]{#1}\n"
+                                        "\\newcommand{\\oo}{Oscar}{\\let\\oo\\relax}\\iffalse\\let\\oo\\relax\\fi"
+                                        "\\newcommand{\\rr}{Romeo}{\\renewcommand{\\rr}[1]{#1}}\\iffalse\\renewcommand{\\rr}[1]{#1}"
+                                        "\\newcommand{\\ss}{Sierra}\\fi{\\gdef\\oo#1{#1}}\\def\\tt{Tango}{\\gdef\\tt#1{#1}}"
+                                        "\\newcommand{\\uu}{Uniform}\\begingroup\\renewcommand{\\uu}[1]{#1}\\endgroup"
+                                        "\\newcommand{\\vv}{Victor}\\begin{quote}\\renewcommand{\\vv}[1]{#1}\\end{quote}"
+                                        "\\newcommand{\\ww}{Whiskey}\\begin{quote}\\input{local}\\end{quote}"
+                                        "\\def\\qq{Quebec}\\def\\qq#1" + "x" * 50 + "{#1}\n"
+                                        "\\input{defs}\n\\begin{document}\n\\end{document}\n"),
+                           ("defs.tex", "\\renewcommand{\\aa}{Alpha again}\\providecommand{\\hh}{Hotel}"
+                                        "\\DeclareRobustCommand{\\jj}{Juliett}\n"),
+                           ("local.tex", "\\renewcommand{\\ww}[1]{#1}\n"),
+                           ("extra.tex", "\\newcommand{\\ii}{India}\\newcommand{\\bb}{Not bravo}\\newcommand{\\ee}{Not echo}\n"),
+                           ("build/main-live.fls", "INPUT ./main.tex\nINPUT ./local.tex\nINPUT ./defs.tex\nINPUT ./extra.tex\n")):
+            put(os.path.join(tmp, name), text)
+        got = latex.project_macros(tmp, os.path.join(tmp, "build", "main-live.fls"))
+    want = {"aa": "Alpha again", "bb": "Bravo", "cc": "Charlie", "dd": "Delta", "gg": "Golf", "hh": "Hotel", "jj": "Juliett",
+            "ii": "India", "mm": "Mike", "rr": "Romeo", "uu": "Uniform", "vv": "Victor", "ww": "Whiskey"}
+    if got != want:
+        fail(f"the paper's macros without arguments: {got}, not {want}")
+    for text in ("{a{b}c}{", "\\{x{y\\}z}}{", "}{{}", "\\\\{a}{"):
+        braces = latex.Braces(text)
+        if wrong := [i for i in range(len(text)) if text[i] == "{" and not latex.escaped(text, i) and
+                     (braces.end(i) or len(text)) != latex.brace_group(text, i)[1]]:
+            fail(f"Braces({text!r}) differs from brace_group at {wrong}")
+    ok("the paper's macros without arguments are read in TeX's order: \\providecommand only if undefined, [0], \\def with"
+       " a space, a redefinition with arguments ending one (not a local one), none from another's body or \\iffalse, a file"
+       " not reached through"
+       " \\input adding only new ones")
 
 
 def turned_synctex():

@@ -13,11 +13,11 @@ import unicodedata
 from . import config
 from .commits import charge, commit_others, paused, remember_write, source_budget, updating
 from .files import fls_file, project_tex_files, within
-from .latex import INPUT_RE, blank_comments, brace_group, escaped, false_blocks, project_macros, read_tex
+from .latex import BRACE_RE, INPUT_RE, Braces, blank_comments, brace_group, escaped, false_blocks, project_macros, read_tex
 from .notes import declared_notes, escape_note, note_kinds, notes, shown_notes, source_digests
 from .roles import at_least
 from .sources import EDITABLE_SIZE, NOTE_LOCK, SourceChanged, SourceTooBig, read_source, write_source, wrote
-from .synctex import inverse_search, nearby_sources
+from .synctex import note_sources
 
 
 # Characters pdflatex sets from UTF-8 without extra packages: ASCII, Latin-1, and the usual
@@ -62,65 +62,224 @@ def plain_key(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text).casefold() if c.isalnum())
 
 
-def macro_letters(macros):
-    """{name: plain_key of the text it typesets} for the paper's macros without arguments (latex.project_macros'
-    {name: body}) that typeset some, e.g. \\newcommand{\\method}{FooNet\\xspace}: the PDF shows that text, not the name.
-    Read as source_letters reads the source (no \\phantom's text), with the macros they use, six deep."""
-    letters = {}
-    for _ in range(6):
-        letters = {name: source_letters(body, 0, len(body), letters)[0][:1000] for name, body in macros.items()}
-    return {name: key for name, key in letters.items() if key}
+# The commands that define a macro: the name they define, its arguments' specification and its body are not typeset
+# there (definition_end).
+DEFINE_RE = re.compile(r"(?:new|renew|provide)(?:command|robustcmd)|DeclareRobustCommand|"
+                       r"(?:New|Renew|Provide|Declare)(?:Expandable)?DocumentCommand|[gex]?def|let")
+LET_RE = re.compile(r"\s*=?\s*")
+SPACES_RE = re.compile(r"[\s\x7f]*")  # (white space, and blank_comments' mark of a line that was all comment)
+# Text typeset as written: \verb|...| and the verbatim environments, where a \def is no definition and no note goes.
+VERB = r"\\verb\*?(?P<delim>[^a-zA-Z\s*])[^\n]*?(?:(?P=delim)|$)"
+VERBATIM = r"\\begin\s*\{(?P<env>verbatim\*?|Verbatim\*?|lstlisting|minted|comment)\}"
+VERB_RE, VERBATIM_RE = re.compile(VERB, re.M), re.compile(VERBATIM)
+DEFINITION_OR_VERBATIM_RE = re.compile(r"\\(?P<define>%s)(?![a-zA-Z@])\*?|(?P<verb>%s)|%s" % (DEFINE_RE.pattern, VERB, VERBATIM), re.M)
+# Bounds on the letters that the paper's macros add (MacroText, source_letters): each macro's text counts up to
+# MACRO_LETTERS letters, the bodies read for one note's placement up to MACRO_WORK characters in all, and the letters
+# that macros add to a stretch of the source up to MACRO_SHARE times its length (plus MACRO_LETTERS); so that no macro,
+# however long or often used, makes a placement slow or large (it runs holding NOTE_LOCK).
+MACRO_LETTERS, MACRO_WORK, MACRO_SHARE = 1000, 100_000, 2
 
 
-def source_letters(raw, lo, hi, macros=None):
-    """(key, at): plain_key of raw[lo:hi] as it would typeset, roughly (without comments, command
-    names, or the arguments of NO_TEXT_ARG_RE commands; a macro of the paper's in macros, macro_letters'
-    {name: letters}, as its letters), with at[i] the index in raw of key[i] (for a macro's letters, the
-    end of its name)."""
+class MacroText:
+    """The letters that the paper's macros without arguments typeset (latex.project_macros' {name: body}, e.g.
+    \\newcommand{\\method}{FooNet\\xspace}): the PDF shows that text, not the name. Each macro's are read when first
+    asked for, as source_letters reads the source (no \\phantom's text), with the macros it uses, six deep; within
+    MACRO_LETTERS and MACRO_WORK (past which a macro not read yet typesets nothing). Only a macro's letters read in
+    full are kept, with how deep they go (so that a macro kept counts as deep as it is): not those cut short by the
+    depth, a macro that uses itself, or MACRO_WORK."""
+
+    def __init__(self, bodies):
+        self.bodies, self.known, self.work, self.active, self.cut, self.deep = bodies, {}, MACRO_WORK, [], False, 0
+
+    def __bool__(self):
+        return bool(self.bodies)
+
+    def letters(self, name):
+        """The letters that \\<name> typesets, or None if it is none of the paper's macros."""
+        if name not in self.bodies:
+            return None
+        if name in self.known and len(self.active) + self.known[name][1] <= 6:
+            self.deep = max(self.deep, self.known[name][1])
+            return self.known[name][0]
+        if len(self.active) >= 6 or name in self.active or self.work <= 0:
+            self.cut = True  # (so what uses it isn't kept either)
+            return ""
+        body = self.bodies[name][:self.work]
+        self.work -= len(body)
+        outer = (self.cut, self.deep) if self.active else (False, 0)
+        self.cut, self.deep = len(body) < len(self.bodies[name]), 0
+        self.active.append(name)
+        try:
+            text = source_letters(body, 0, len(body), self, MACRO_LETTERS)[0]
+        finally:
+            self.active.pop()
+        if not self.cut:
+            self.known[name] = text, self.deep + 1
+        self.cut, self.deep = self.cut or outer[0], max(outer[1], self.deep + 1)
+        return text
+
+
+def source_letters(raw, lo, hi, macros=None, limit=None):
+    """(key, at): plain_key of raw[lo:hi] as it would typeset, roughly (without comments, command names, the arguments
+    of NO_TEXT_ARG_RE commands, or definitions; a macro of the paper's as its letters, from macros, a MacroText), with
+    at[i] the index in raw of key[i] (for a macro's letters, the end of its name). At most limit letters; the macros'
+    letters at most MACRO_SHARE times as many as raw[lo:hi] has characters, plus MACRO_LETTERS (then a macro adds
+    none). Nothing past hi is read, but for a few characters of a command's name."""
     key, at, i = [], [], lo
-    while i < hi:
+    room = MACRO_SHARE * (hi - lo) + MACRO_LETTERS
+    while i < hi and (limit is None or len(key) < limit):
         c = raw[i]
         if c == "%":  # to the end of the line
-            i = raw.find("\n", i)
+            i = raw.find("\n", i, hi)
             i = hi if i < 0 else i
         elif c == "\\":
             m = CMD_RE.match(raw, i)
-            i = m.end()
-            if m.group(1) and NO_TEXT_ARG_RE.fullmatch(m.group(1)):
-                args = 2 if TWO_ARGS_RE.fullmatch(m.group(1)) else 1
-                while i < hi:
-                    if raw[i].isspace():
-                        i += 1
-                    elif raw[i] == "[":
-                        i = raw.find("]", i)
-                        i = hi if i < 0 else i + 1
-                    elif raw[i] == "{" and args:
-                        i, args = brace_group(raw, i)[1], args - 1
-                    elif raw[i] == "\\" and args:  # (an argument without braces: \phantom\method)
-                        i, args = CMD_RE.match(raw, i).end(), args - 1
-                    else:
-                        break
-            elif m.group(1) and macros and m.group(1) in macros:
-                key.extend(macros[m.group(1)])
-                at.extend([m.end() - 1] * len(macros[m.group(1)]))
+            i, name = m.end(), m.group(1)
+            if not name:
+                continue
+            if name == "verb" and (verb := VERB_RE.match(raw, m.start())):  # (verbatim text: no note goes there)
+                i = min(hi, verb.end())
+            elif name == "begin" and (verbatim := VERBATIM_RE.match(raw, m.start())):
+                i = verbatim_end(raw, verbatim, hi)
+            elif NO_TEXT_ARG_RE.fullmatch(name):
+                i = arguments_end(raw, i, hi, 2 if TWO_ARGS_RE.fullmatch(name) else 1)
+            elif DEFINE_RE.fullmatch(name):
+                i = definition_end(raw, i, hi, name)
+            elif macros is not None and room > 0 and (text := macros.letters(name)):
+                text = text[:room]
+                room -= len(text)
+                key.extend(text)
+                at.extend([m.end() - 1] * len(text))
         else:
-            for k in plain_key(c):
-                key.append(k)
+            if not c.isascii():
+                for k in plain_key(c):
+                    key.append(k)
+                    at.append(i)
+            elif c.isalnum():  # (plain_key's, quicker)
+                key.append(c.lower())
                 at.append(i)
             i += 1
+    if limit is not None:
+        del key[limit:], at[limit:]
     return "".join(key), at
 
 
-def bracket_end(raw, i):
-    """Index after the [...] at raw[i] (an optional argument, its braces balanced), or after the [ alone if it
-    doesn't close before a paragraph break."""
+def group_end(raw, i, hi):
+    """Index after the {...} group at raw[i], as brace_group finds it, or hi if it doesn't close before hi (brace_group
+    reads on to the end of the text for a group that doesn't close: for many of them, a time quadratic in the text's
+    length)."""
     depth = 0
-    for j in range(i + 1, len(raw)):
+    for m in BRACE_RE.finditer(raw, i, hi):
+        if not escaped(raw, m.start()):
+            depth += 1 if m.group() == "{" else -1
+            if depth == 0:
+                return m.end()
+    return hi
+
+
+def arguments_end(raw, i, hi, args):
+    """Index after the args arguments (and any [...] options) of a command, from raw[i] just after its name; not past
+    hi."""
+    while i < hi:
+        if raw[i].isspace():
+            i += 1
+        elif raw[i] == "[":
+            i = raw.find("]", i, hi)
+            i = hi if i < 0 else i + 1
+        elif raw[i] == "{" and args:
+            i, args = group_end(raw, i, hi), args - 1
+        elif raw[i] == "\\" and args:  # (an argument without braces: \phantom\method)
+            i, args = CMD_RE.match(raw, i).end(), args - 1
+        else:
+            break
+    return i
+
+
+def blank_end(raw, i, hi):
+    """Index of the first character from raw[i] on that is neither white space (nor blank_comments' mark) nor in a
+    comment, or hi."""
+    while i < hi:
+        if raw[i].isspace() or raw[i] == "\x7f":
+            i += 1
+        elif raw[i] == "%":
+            i = raw.find("\n", i, hi)
+            i = hi if i < 0 else i + 1
+        else:
+            break
+    return min(i, hi)
+
+
+def definition_end(raw, i, hi, command):
+    """Index after the rest of a definition, from raw[i] just after its command (DEFINE_RE's): the name it defines,
+    its arguments' specification and its body, comments among them, none of which is typeset there (a note among them
+    would break the definition, or go into every use of the macro); not past hi. One whose body or option doesn't end
+    (before a paragraph break, for an option) is taken to run to hi: where it ends is unknown, so no note goes there."""
+    i = blank_end(raw, i, hi)
+    if raw.startswith("{", i):  # (\newcommand{\name})
+        i = group_end(raw, i, hi)
+    elif raw.startswith("\\", i):
+        i = CMD_RE.match(raw, i).end()
+    else:
+        return i
+    if command == "let":  # (\let\a\b, \let\a=\b)
+        i = LET_RE.match(raw, i, hi).end()
+        return min(hi, CMD_RE.match(raw, i).end() if raw.startswith("\\", i) else i + 1)
+    if command.endswith("def"):  # (its parameters, #1#2 or delimited, run to its body)
+        j = raw.find("{", i, hi)
+        return hi if j < 0 else group_end(raw, j, hi)
+    groups = 2 if command.endswith("DocumentCommand") else 1  # (an argument specification, then the body)
+    while groups and (i := blank_end(raw, i, hi)) < hi:
+        if raw[i] == "[":
+            if (end := bracket_end(raw, i, hi)) == i + 1:
+                return hi
+            i = end
+        elif raw[i] == "{":
+            i, groups = group_end(raw, i, hi), groups - 1
+        else:
+            break
+    return i
+
+
+def inside_definition(raw, i, spans):
+    """The end of the definition that holds raw[i] (spans: definitions(raw)), or None if none does."""
+    k = bisect.bisect_right(spans, (i, len(raw) + 1)) - 1
+    return spans[k][1] if k >= 0 and spans[k][0] < i < spans[k][1] else None
+
+
+def verbatim_end(raw, m, hi):
+    """Index after the verbatim environment that a match m of VERBATIM begins (after its \\end), or hi if it doesn't end
+    before hi."""
+    end = raw.find("\\end{%s}" % m.group("env"), m.end(), hi)
+    return hi if end < 0 else end + len("\\end{%s}" % m.group("env"))
+
+
+def definitions(raw):
+    """[(start, end)] of the definitions in raw (definition_end's), in order, none inside another or in verbatim text: a
+    note never goes there, and a stretch searched for the selection's words starts after one it would start in. In a
+    time linear in raw's length."""
+    text, spans, after = blank_comments(raw), [], 0
+    for m in DEFINITION_OR_VERBATIM_RE.finditer(text):
+        if m.start() < after or escaped(text, m.start()):
+            continue
+        if m.group("define"):
+            after = definition_end(text, m.end(), len(text), m.group("define"))
+            spans.append((m.start(), after))
+        else:
+            after = m.end() if m.group("verb") else verbatim_end(text, m, len(text))
+    return spans
+
+
+def bracket_end(raw, i, hi=None):
+    """Index after the [...] at raw[i] (an optional argument, its braces balanced), or after the [ alone if it
+    doesn't close before a paragraph break (or hi)."""
+    depth = 0
+    for j in range(i + 1, len(raw) if hi is None else hi):
         c = raw[j]
-        depth += {"{": 1, "}": -1}.get(c, 0)
+        if c in "{}" and not escaped(raw, j):
+            depth += 1 if c == "{" else -1
         if depth < 0 or c == "\n" and PARAGRAPH_BREAK_RE.match(raw, j):
             break
-        if c == "]" and depth == 0:
+        if c == "]" and depth == 0 and not escaped(raw, j):  # (\] is no bracket)
             return j + 1
     return i + 1
 
@@ -128,18 +287,22 @@ def bracket_end(raw, i):
 def token_end(raw, i):
     """Index after the rest of the token raw[i - 1] belongs to: on through punctuation, closing
     braces, and attached commands such as ~\\cite{...} (with their optional arguments, spaces and
-    all), to the next space outside braces and math; never past a comment, an alignment tab &, or a
-    row break \\\\."""
+    all), to the next space outside braces and math; never past a comment, an alignment tab &, a
+    row break \\\\, or into a definition, nor onto a command whose option doesn't close (before it)."""
     depth = 0
     math = raw.count("$", raw.rfind("\n", 0, i) + 1, i) % 2 == 1
     while i < len(raw):
         c = raw[i]
         if c == "\\":
-            if raw.startswith("\\\\", i):
+            m = CMD_RE.match(raw, i)
+            if raw.startswith("\\\\", i) or m.group(1) and DEFINE_RE.fullmatch(m.group(1)):
                 break
-            i = CMD_RE.match(raw, i).end()
-            while raw.startswith("[", i):  # (as \citep[see][p.~3]{key})
-                i = bracket_end(raw, i)
+            j = m.end()
+            while raw.startswith("[", j):  # (as \citep[see][p.~3]{key})
+                if (end := bracket_end(raw, j)) == j + 1:
+                    return i
+                j = end
+            i = j
             continue
         if c in "%&" or (c.isspace() and depth == 0 and not math):
             break
@@ -154,9 +317,18 @@ def token_end(raw, i):
 
 
 RADII = (3, 12, 40)  # (lines around SyncTeX's: it is usually right; look further only if need be)
+SELECTION_WORDS = 64  # (the selection's last words that count: the note goes after them)
+# (find_site's last resort: the most files it reads, the most bytes of a file it reads, and the characters it searches)
+INCLUDED_FILES, INCLUDED_BYTES, INCLUDED_CHARS = 4, 1_000_000, 200_000
+COMMAND_RE = re.compile(r"\\[a-zA-Z@]")  # (a control word: in a match of the source's own letters, maybe a macro)
 LABEL_NUMBER_RE = re.compile(r"[a-z]?\d+[a-z\d]*")  # (the number of a caption's label, as plain_key has it: 1, a1, s3, 2b)
-CAPTION_RE = re.compile(r"\\(?:sub)?caption(of)?\*?\s*")
-SPACES_RE = re.compile(r"[\s\x7f]*")  # (white space, and blank_comments' mark of a line that was all comment)
+CAPTION_RE = re.compile(r"\\(sub)?caption(of)?(\*)?\s*")
+ENV_RE = re.compile(r"\\(begin|end)\s*\{\s*([^{}\s]+)\s*\}")
+FLOAT_RE = re.compile(r"(?:wrap|sideways|SC)?(figure|table|algorithm)\*?|sub(?:figure|table)")
+# The words that a caption's label starts with (as plain_key has them), by the kind of float; and the macros that name
+# it, which the paper may set (\renewcommand{\figurename}{Fig.}).
+LABEL_WORDS = {"figure": ("figure", "fig"), "table": ("table", "tab"), "algorithm": ("algorithm", "alg")}
+LABEL_NAMES = {"figure": "figurename", "table": "tablename"}
 
 
 def selection_words(selection):
@@ -175,12 +347,12 @@ def around(starts, first, last, radius, size):
     return lo, starts[last + radius] if last + radius < len(starts) else size
 
 
-def words_hit(raw, lo, hi, line, starts, words, macros=None):
-    """Where in raw[lo:hi] a note after the selection's words (selection_words) goes: (index, dropped, span), or None.
-    After the token where the selection's last words end, the occurrence nearest line (starts: line_starts); trailing
-    words not found in the source (math, references) are dropped (dropped counts them), and span is how many of the
-    words before them matched (up to 4)."""
-    key, at = source_letters(raw, lo, hi, macros)
+def words_hit(raw, key, at, line, starts, words):
+    """Where in raw a note after the selection's words (selection_words) goes: (index, dropped, span, first, last), or
+    None; key and at: source_letters' of the stretch of raw to look in. After the token where the selection's last words
+    end, the occurrence nearest line (starts: line_starts); trailing words not found in the source (math, references)
+    are dropped (dropped counts them), span is how many of the words before them matched (up to 4), and first and last
+    are the indexes in raw of the match's first and last letters."""
     for end in range(len(words), 0, -1):
         for span in (4, 3, 2, 1):
             chunk = "".join(words[end - span:end]) if span <= end else ""
@@ -190,150 +362,304 @@ def words_hit(raw, lo, hi, line, starts, words, macros=None):
             hits = [m.start() for m in re.finditer(re.escape(chunk), key)]
             if hits:
                 best = min(hits, key=lambda h: abs(bisect.bisect_right(starts, at[h]) - line))
-                return token_end(raw, at[best + len(chunk) - 1] + 1), len(words) - end, span
+                last = at[best + len(chunk) - 1]
+                return token_end(raw, last + 1), len(words) - end, span, at[best], last
     return None
+
+
+def grade(hit, words):
+    """How well words_hit's hit holds words: 2 for all of them (their last four, at most), 1 for two or more of the last
+    ones (or the one word), 0 for some, with trailing ones dropped; with the dropped words and the span to break ties."""
+    whole = 2 if hit[2] >= min(4, len(words)) else 1 if hit[2] >= min(2, len(words)) else 0
+    return (whole if not hit[1] else 0), -hit[1], hit[2]
 
 
 def note_site(raw, line, selection, macros=None):
     """(index, dropped): where in raw a note on the selected PDF text goes, given the line SyncTeX
     put the selection's end on: after the token where the selection's last words end (words_hit).
     Trailing words not found in the source (math, references) are dropped (dropped counts them);
-    index is None if none are found. macros: macro_letters'."""
+    index is None if none are found. macros: find_site's."""
     site = find_site([(None, raw, line)], selection, macros)
     return (site[2], site[3]) if site else (None, 0)
 
 
+def float_kind(text, pos):
+    """The kind of float whose environment holds text[pos] (comments blanked): "figure", "table" or "algorithm"; None
+    in a subfigure or a subtable (whose captions' labels are (a), (b)); "" in none (a caption in a file that a float
+    \\inputs)."""
+    stack, open_ = [], {}  # (open_: how many of each are on the stack, so that an \end without a \begin costs nothing)
+    for m in ENV_RE.finditer(text, 0, pos):
+        name = m.group(2)
+        if m.group(1) == "begin":
+            stack.append(name)
+            open_[name] = open_.get(name, 0) + 1
+        elif open_.get(name):
+            while (top := stack.pop()) != name:
+                open_[top] -= 1
+            open_[name] -= 1
+    for name in reversed(stack):
+        if kind := FLOAT_RE.fullmatch(name):
+            return kind.group(1)
+    return ""
+
+
 def caption_text(raw, line, starts):
-    """(start, end): the text (the indexes inside its braces) of the caption (\\caption, \\captionof, \\subcaption)
+    """(start, end, kind): the text (the indexes inside its braces) of the caption (\\caption, \\captionof, \\subcaption)
     whose text ends on line or runs through it, with no other text on its first line or the line of its closing brace,
-    or None. SyncTeX puts a caption's words on that line: TeX typesets them from the argument it has read by then."""
-    text, found = blank_comments(raw), None
-    for m in CAPTION_RE.finditer(text):
-        i = m.end()
-        if m.group(1):  # (\captionof{type})
+    or None. SyncTeX puts a caption's words on that line: TeX typesets them from the argument it has read by then. kind:
+    the float whose label the class typesets before the text (Table 1), as float_kind or \\captionof's type has it, or
+    None for a caption without one (\\caption*, \\subcaption, \\captionof a type without LABEL_WORDS). In a time linear
+    in raw's length, however many captions it holds."""
+    text, found, edges = blank_comments(raw), None, {}
+    captions = list(CAPTION_RE.finditer(text))
+    braces = Braces(text) if captions else None
+
+    def letters_at(n):  # (the indexes in raw of the first and the last letter that line n typesets, or None)
+        if n not in edges:
+            at = source_letters(text, starts[n - 1], starts[n] if n < len(starts) else len(raw))[1]
+            edges[n] = (at[0], at[-1]) if at else None
+        return edges[n]
+
+    for k, m in enumerate(captions):
+        i, kind = m.end(), None
+        if m.group(2):  # (\captionof{type})
             if not text.startswith("{", i):
                 continue
-            i = brace_group(text, i)[1]
+            kind, i = i, braces.end(i) or len(text)
         i = SPACES_RE.match(text, i).end()
-        if text.startswith("[", i):  # (a short caption, for the list of figures)
-            depth = 0
-            for j in range(i, len(text)):
-                depth += {"{": 1, "}": -1}.get(text[j], 0)
+        if text.startswith("[", i):  # (a short caption, for the list of figures; it holds no other caption)
+            depth, stop = 0, captions[k + 1].start() if k + 1 < len(captions) else len(text)
+            for j in range(i, stop):
+                if text[j] in "{}" and not escaped(text, j):
+                    depth += 1 if text[j] == "{" else -1
                 if text[j] == "]" and depth == 0:
                     break
+            else:
+                continue
             i = SPACES_RE.match(text, j + 1).end()
         if not text.startswith("{", i):
             continue
-        end = brace_group(text, i)[1]
-        if not bisect.bisect_right(starts, i) <= line <= bisect.bisect_right(starts, end - 1):
-            continue
+        end = braces.end(i) or len(text)
         first, close = bisect.bisect_right(starts, m.start()), bisect.bisect_right(starts, end - 1)
-        before = source_letters(raw, starts[first - 1], m.start())[0]  # (no other text on the caption's lines)
-        after = source_letters(raw, end, starts[close] if close < len(starts) else len(raw))[0]
-        if not before and not after:
-            found = (i + 1, end - 1)
-    return found
+        if not bisect.bisect_right(starts, i) <= line <= close:
+            continue
+        before, after = letters_at(first), letters_at(close)  # (no other text on the caption's first line or its last)
+        if (before is None or before[0] >= m.start()) and (after is None or after[1] < end):
+            found = i + 1, end - 1, m, kind
+    if not found:
+        return None
+    start, end, m, kind = found
+    if m.group(1) or m.group(3):
+        kind = None
+    elif kind is not None:  # (\captionof's type: the text of its {...})
+        kind = text[kind + 1:(braces.end(kind) or kind + 1) - 1].strip()
+        kind = kind if kind in LABEL_WORDS else None
+    else:
+        kind = float_kind(text, m.start())
+    return start, end, kind
 
 
-def caption_site(raw, line, starts, words, macros=None):
-    """(index, dropped, lead) for a selection in a caption that starts with its label (Table 1, Fig. 2:), which the
-    class typesets and the source lacks: after the words that follow the label, in the caption's text; for a
-    selection of the label alone, at the start of the text (lead: the note goes before it). None otherwise."""
-    cap = caption_text(raw, line, starts)
-    if not cap or len(words) < 2 or not words[0].isalpha() or not LABEL_NUMBER_RE.fullmatch(words[1]):
+def caption_site(raw, cap, starts, line, words, labels, hit_in):
+    """(index, dropped, lead, grade) for a selection in a caption (cap: caption_text's) that starts with its label
+    (Table 1, Fig. 2:), which the class typesets and the source lacks: after the words that follow the label, in the
+    caption's text (hit_in finds them: search_sources'); for a selection of the label alone, at the start of the text
+    (lead: the note goes before it). None for a caption without a label, or a selection that doesn't start with a word
+    of the label of the caption's kind of float (labels(kind, word) says; for a caption whose float this file doesn't
+    begin, of any kind) and a number."""
+    start, end, kind = cap
+    if kind is None or len(words) < 2 or not LABEL_NUMBER_RE.fullmatch(words[1]) or not labels(kind, words[0]):
         return None
     if words[2:]:
-        hit = words_hit(raw, *cap, line, starts, words[2:], macros)
-        return hit and (hit[0], hit[1], False)
-    return SPACES_RE.match(blank_comments(raw), cap[0], cap[1]).end(), 0, True
+        hit = hit_in(raw, start, end, line, starts, words[2:], False)
+        return hit and (hit[0], hit[1], False, grade(hit, words[2:]))
+    return SPACES_RE.match(blank_comments(raw), start, end).end(), 0, True, (2, 0, 2)
 
 
 def find_site(sources, selection, macros=None, included=None):
     """Where a note on the selected PDF text goes: (key, raw, index, dropped, lead), or None if none of the words are
     found. sources: [(key, raw, line)], the source lines the selection's end may be on, the likeliest first
-    (synctex.nearby_sources); a key names one source (its path, say). macros: macro_letters'.
+    (synctex.nearby_sources); a key names one source (its path, say). The selection's last SELECTION_WORDS words count.
 
-    First, in a caption that ends on the first source's line or runs through it (caption_text), as SyncTeX puts all of
-    a caption's words on the line of its closing brace: in its text alone, then for a selection that starts with the
-    caption's label, which the class typesets and the source lacks (caption_site; lead: the note goes before the
-    caption's text). Then radius by radius (RADII), the first at which a source's lines around its line (or its
-    caption) hold the words (words_hit) wins, the first such source in order; a source but the first counts only
-    within RADII[0] lines, with none of the words dropped and two or more matched (or a one-word selection). Last, the files that an \\input or \\include within RADII[0]
-    lines of a source's line reads: included(key, raw, lo, hi) gives their [(key, raw)] for such commands in raw[lo:hi]."""
-    words = selection_words(selection)
-    sources = [(key, raw, starts, min(max(line, 1), len(starts)))
-               for key, raw, line in sources for starts in (line_starts(raw),)]
+    The places to look, in order: a caption that ends on the first source's line or runs through it (caption_text),
+    as SyncTeX puts all of a caption's words on the line of its closing brace: in its text, then for a selection that
+    starts with the caption's label, which the class typesets and the source lacks (caption_site; lead: the note goes
+    before the caption's text); then radius by radius (RADII), each source's lines around its line (or its caption), a
+    source but the first only within RADII[0] lines; last, the files that an \\input or \\include within RADII[0] lines
+    of a source's line reads (included(key, raw, lo, hi) gives their (key, raw) for such commands in raw[lo:hi]; at most
+    INCLUDED_FILES of them, each up to INCLUDED_CHARS characters). The first place that holds all of the words wins
+    (grade 2); else the first with two or more of the last ones (1); else the first in the first source with some.
+    Never in a definition (definitions).
 
-    def first_of(hits):
-        """find_site's answer for the first good one of hits, [(rank, key, raw, words_hit's)], or None."""
-        for rank, key, raw, hit in hits:
-            if hit and (rank == 0 or not hit[1] and hit[2] >= min(2, len(words))):
-                return key, raw, hit[0], hit[1], False
-        return None
+    In each place, first the source's own letters, then, unless they hold all of the words, the paper's macros as the
+    text they typeset too: macros, a MacroText, or a function that gives one (called when first needed)."""
+    words = selection_words(selection)[-SELECTION_WORDS:]
+    places = []
+    for key, raw, line in sources:
+        starts = line_starts(raw)
+        line = min(max(line, 1), len(starts))
+        places.append((key, raw, starts, line, caption_text(raw, line, starts)))
+    return search_sources(places, words, macros, included)
 
-    caps = [caption_text(raw, line, starts) for key, raw, starts, line in sources]
-    if sources and caps[0]:
-        key, raw, starts, line = sources[0]
-        if site := first_of([(0, key, raw, words_hit(raw, *caps[0], line, starts, words, macros))]):
-            return site
-        if site := caption_site(raw, line, starts, words, macros):
+
+def search_sources(sources, words, macros, included):
+    """find_site's search of sources, [(key, raw, starts, line, caption_text's)], for words: (key, raw, index, dropped,
+    lead), or None."""
+    letters, defs, blanks, paper = {}, {}, {}, [macros]
+
+    def macro_text():  # (the paper's MacroText, or None if it has none)
+        if callable(paper[0]):
+            paper[0] = paper[0]()
+        return paper[0] or None
+
+    def labels(kind, word):  # (whether word starts a label of kind: LABEL_WORDS', else the paper's \figurename or \tablename)
+        kinds = [kind] if kind else list(LABEL_WORDS)
+        if any(word in LABEL_WORDS[k] for k in kinds):
+            return True
+        return bool(text := macro_text()) and any(text.letters(LABEL_NAMES[k]) == word for k in kinds if k in LABEL_NAMES)
+
+    def blanked(raw):  # (raw with its comments blanked, at the same indexes: the letters are read from it)
+        if id(raw) not in blanks:
+            blanks[id(raw)] = blank_comments(raw)
+        return blanks[id(raw)]
+
+    def inside(raw, i):  # (the end of the definition that holds raw[i], or None)
+        if id(raw) not in defs:
+            defs[id(raw)] = definitions(raw)
+        return inside_definition(raw, i, defs[id(raw)])
+
+    def hit_in(raw, lo, hi, line, starts, words=words, by_line=True):
+        """words_hit's best hit for words in raw[lo:hi], with the source's own letters or with the macros' too: the one
+        with more of the words, then (by_line) the nearer line; with the source's own letters alone if they hold all of
+        the words on line itself (or anywhere, without by_line: in a caption, whose words SyncTeX puts on one line), and
+        the match runs over no command, which may be a macro that prints more (else the macros' letters decide)."""
+        lo, best = inside(raw, lo) or lo, None
+        far = lambda hit: abs(bisect.bisect_right(starts, hit[0]) - line) if by_line else 0
+        rank = lambda hit: (grade(hit, words)[0], -far(hit), grade(hit, words))
+        for expand in (False, True):
+            across = best and COMMAND_RE.search(raw, best[3], best[4])
+            if lo >= hi or expand and best and rank(best)[:2] == (2, 0) and not across:
+                break
+            text = macro_text() if expand else None
+            if expand and text is None:
+                break
+            if expand and across:
+                best = None
+            if (id(raw), lo, hi, expand) not in letters:  # (each stretch read once: for a short file, the radii's are the same)
+                letters[id(raw), lo, hi, expand] = source_letters(blanked(raw), lo, hi, text)  # (no brace in a comment counts)
+            hit = words_hit(raw, *letters[id(raw), lo, hi, expand], line, starts, words)
+            if hit and inside(raw, hit[0]) is None and (best is None or rank(hit) > rank(best)):
+                best = hit
+        return best
+
+    def hits():
+        """(rank, key, raw, (index, dropped, lead), grade) for each place that holds some of the words, in find_site's
+        order; rank: the source's, None for an included file."""
+        if sources and sources[0][4]:
+            key, raw, starts, line, cap = sources[0]
+            if hit := hit_in(raw, cap[0], cap[1], line, starts, by_line=False):
+                yield 0, key, raw, (hit[0], hit[1], False), grade(hit, words)
+            if site := caption_site(raw, cap, starts, line, words, labels, hit_in):
+                yield 0, key, raw, site[:3], site[3]
+        spans = [(min(bisect.bisect_right(starts, cap[0]), line), max(bisect.bisect_right(starts, cap[1]), line)) if cap
+                 else (line, line) for key, raw, starts, line, cap in sources]
+        for radius in RADII:
+            for rank, (key, raw, starts, line, cap) in enumerate(sources):
+                if (rank == 0 or radius == RADII[0]) and \
+                        (hit := hit_in(raw, *around(starts, *spans[rank], radius, len(raw)), line, starts)):
+                    yield rank, key, raw, (hit[0], hit[1], False), grade(hit, words)
+        read = set()
+        for key, raw, starts, line, cap in sources if included else ():
+            children = iter(included(key, raw, *around(starts, line, line, RADII[0], len(raw))))
+            while len(read) < INCLUDED_FILES and (child := next(children, None)):
+                if child[0] in read:
+                    continue
+                read.add(child[0])
+                text = child[1]
+                head = min(len(text), INCLUDED_CHARS)
+                if hit := hit_in(text, 0, head, 1, line_starts(text[:head])):
+                    yield None, child[0], text, (hit[0], hit[1], False), grade(hit, words)
+
+    best = None
+    for rank, key, raw, site, quality in hits():
+        if inside(raw, site[0]) is not None:  # (as a caption's label can be, in a macro's body)
+            continue
+        if quality[0] == 2:
             return key, raw, *site
-    spans = [(min(bisect.bisect_right(starts, cap[0]), line), max(bisect.bisect_right(starts, cap[1]), line)) if cap
-             else (line, line) for (key, raw, starts, line), cap in zip(sources, caps)]
-    for radius in RADII:
-        if site := first_of([(rank, key, raw, words_hit(raw, *around(starts, *spans[rank], radius, len(raw)), line, starts,
-                                                       words, macros))
-                            for rank, (key, raw, starts, line) in enumerate(sources) if rank == 0 or radius == RADII[0]]):
-            return site
-    for key, raw, starts, line in sources if included else ():
-        for child, text in included(key, raw, *around(starts, line, line, RADII[0], len(raw))):
-            if hit := words_hit(text, 0, len(text), 1, line_starts(text), words, macros):
-                return child, text, hit[0], hit[1], False
-    return None
+        if (quality[0] or rank == 0) and (best is None or quality[0] > best[1]):
+            best = (key, raw, *site), quality[0]
+    return best and best[0]
+
+
+def walk_groups(text, lo, points):
+    """(point, stack) for each of points (indexes from lo on, in order): stack, the indexes of the unescaped { still
+    open there, outermost first, from one pass over text[lo:] (the same list each time, changing as the walk goes on)."""
+    stack, braces = [], BRACE_RE.finditer(text, lo)
+    m = next(braces, None)
+    for point in points:
+        while m and m.start() < point:
+            if not escaped(text, m.start()):
+                if m.group() == "{":
+                    stack.append(m.start())
+                elif stack:
+                    stack.pop()
+            m = next(braces, None)
+        yield point, stack
 
 
 def enclosing_group(text, lo, pos):
     """Index of the innermost { still open at pos, scanning from lo, or None."""
-    stack = []
-    for j in range(lo, pos):
-        if text[j] not in "{}" or escaped(text, j):
-            continue
-        if text[j] == "{":
-            stack.append(j)
-        elif stack:
-            stack.pop()
+    stack = next(walk_groups(text, lo, [pos]))[1]
     return stack[-1] if stack else None
+
+
+def command_before(text, lo, hi):
+    """(name, starred) of the control word that text[lo:hi] ends with, white space after it left out, or None: in a
+    time bound by that word and that space."""
+    while hi > lo and text[hi - 1].isspace():
+        hi -= 1
+    starred = hi > lo and text[hi - 1] == "*"
+    end = hi = hi - starred
+    while hi > lo and (text[hi - 1].isalpha() or text[hi - 1] == "@"):
+        hi -= 1
+    if end == hi or hi == lo or text[hi - 1] != "\\" or escaped(text, hi - 1):
+        return None
+    return text[hi:end], starred
+
+
+HEADING_NAME_RE = re.compile(r"part|chapter|(?:sub)*section|(?:sub)?paragraph|title")
 
 
 def safe_site(raw, pos, note_macros=()):
     """(index, protected): where a note meant for raw[pos] goes. Out of a heading's argument or
     another note (after it), and out of text marked LATEX_WORKBENCH_PROTECTED: after the caption or other
-    group holding the marker, or after a marker that ends the paragraph or starts the next one."""
+    group holding the marker, or after a marker that ends the paragraph or starts the next one; never into a
+    definition (after it). In a time linear in the paragraph's length."""
     text = blank_comments(raw)  # (a commented-out marker protects nothing)
     breaks = list(PARAGRAPH_BREAK_RE.finditer(text))
     start = max([b.end() for b in breaks if b.end() <= pos], default=0)
     following = [b for b in breaks if b.start() >= pos]
     end = following[0].start() if following else len(text)
-    note_re = re.compile(r"\\(?:%s)\s*$" % "|".join(map(re.escape, note_macros))) if note_macros else None
-    group, outside = enclosing_group(text, start, pos), None
-    while group is not None:  # innermost to outermost
-        if HEADING_RE.search(text, start, group) or (note_re and note_re.search(text, start, group)):
+    names, braces, outside = set(note_macros), Braces(text), None
+    for group in reversed(list(next(walk_groups(text, start, [pos]))[1])):  # (innermost to outermost)
+        if (word := command_before(text, start, group)) and (HEADING_NAME_RE.fullmatch(word[0]) or word[0] in names and not word[1]):
             outside = group
-        group = enclosing_group(text, start, group)
     if outside is not None:
-        pos = brace_group(text, outside)[1]
+        pos = braces.end(outside) or len(text)
     if not config.PROTECTED_RE:
-        return pos, False
+        return inside_definition(raw, pos, definitions(raw)) or pos, False
     markers = list(config.PROTECTED_RE.finditer(text, start, end))
     if following:  # a marker opening the next paragraph protects this one
         m = config.PROTECTED_RE.match(text, re.compile(r"\s*").match(text, following[0].end()).end())
         markers += [m] if m else []
-    sites = []
+    spans = definitions(raw)  # (a marker in a macro's definition marks no text there)
+    markers = [m for m in markers if inside_definition(raw, m.start(), spans) is None]
+    sites, groups = [], dict((point, stack[-1] if stack else None)
+                             for point, stack in walk_groups(text, start, sorted({m.start() for m in markers})))
     for m in markers:
-        group = enclosing_group(text, start, m.start())
-        sites.append(brace_group(text, group)[1] if group is not None else m.end())
+        group = groups[m.start()]
+        sites.append((braces.end(group) or len(text)) if group is not None else m.end())
     site = min((s for s in sites if s >= pos), default=None)
-    return (site, True) if site is not None else (pos, False)
+    return (site, True) if site is not None else (inside_definition(raw, pos, spans) or pos, False)
 
 
 def note_request(server, req, user):
@@ -383,11 +709,10 @@ def note_request(server, req, user):
             return 403, {"error": "you can edit or delete only your own notes"}
         if action == "add":
             spot = int(req["page"]), float(req["x"]), float(req["y"]), bool(req.get("clean"))
-            found = inverse_search(root, pdf, *spot)
+            found, near = note_sources(root, pdf, *spot)
             if isinstance(found[0], int):
                 return found[0], {"error": found[1]}
             src, line = found
-            near = nearby_sources(root, pdf, *spot, found)
         elif action in ("edit", "resolve", "reply", "delete"):
             src, line = os.path.join(root, req["source"]), int(req["line"])
             if action in ("resolve", "reply") and req["who"] not in kinds:
@@ -476,26 +801,32 @@ def add_site(root, files, found, order, req):
         return 413, {"error": error}
     texts = {found[0]: found[1]}
 
-    def text_of(path):
+    def text_of(path):  # (None for a file that can't take a note: not the paper's, or past EDITABLE_SIZE)
         if path not in texts:
             try:
-                texts[path] = read_source(path) if path in files else None
+                texts[path] = read_source(path) if path in files and os.path.getsize(path) <= EDITABLE_SIZE else None
             except (OSError, UnicodeDecodeError, SourceChanged):
                 texts[path] = None
         return texts[path]
 
+    def size_of(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return INCLUDED_BYTES + 1
+
     def included(path, raw, lo, hi):  # (the paper's .tex files that \input or \include in raw[lo:hi] read)
-        for m in INPUT_RE.finditer(blank_comments(raw), lo, hi):
+        for m in INPUT_RE.finditer(blank_comments(raw[lo:hi])):
             name = os.path.join(root, m.group(1).strip())
             child = next((p for p in map(os.path.realpath, (name, name + ".tex")) if p in files and p != path), None)
-            if child and text_of(child) is not None:
+            if child and (child in texts or size_of(child) <= INCLUDED_BYTES) and text_of(child) is not None:
                 yield child, texts[child]
 
     sources = [(path, text_of(path), n) for path, n in dict.fromkeys(order) if text_of(path) is not None]
-    macros = macro_letters(project_macros(root, fls_file(root, req["pdf"])))
+    macros = lambda: MacroText(project_macros(root, fls_file(root, req["pdf"])))  # (read only if need be: find_site)
     site = find_site(sources, str(req.get("selection", "")), macros, included)
     if site is None:
-        rel = os.path.relpath(found[0], root)
+        rel = os.path.relpath(found[0], os.path.realpath(root))  # (found's is a real path)
         return 422, {"error": f"couldn't find the selected words near {rel}:{found[2]}; select a few words of plain text"}
     return 200, (site[0], site[1], site[2:])
 

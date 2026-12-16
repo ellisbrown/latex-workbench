@@ -89,7 +89,11 @@ TYPED_TEXT = (("---", "—"), ("--", "–"), ("``", "“"), ("''", "”"), ("`",
 INLINE_MATH_RE = re.compile(r"(?<!\\)\$\$?((?:\\.|[^$\\])+)\$\$?|\\\((.*?)\\\)", re.S)
 # The color a color command takes before its text, or alone (\color{red}): \textcolor[rgb]{1,0,0}{...} -> {...}.
 COLOR_SPEC_RE = re.compile(r"\\(?:textcolor|color|colorbox)\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}")
-MACRO_DEF_RE = re.compile(r"\\(?:(?:re|provide)?newcommand\*?|DeclareRobustCommand\*?)\s*\{?\\([a-zA-Z@]+)\}?\s*(?=\{)|\\def\\([a-zA-Z@]+)(?=\{)")
+# The commands that define a macro (parse_definition reads what follows): \newcommand and its kin (group 1: new, renew
+# or provide), \DeclareRobustCommand, and \def and its kin (group 3).
+DEF_HEAD_RE = re.compile(r"\\(?:(new|renew|provide)command|(DeclareRobustCommand)|([gex]?def))(?![a-zA-Z@])\*?")
+DEF_NAME_RE = re.compile(r"\s*(?:\{\s*\\([a-zA-Z@]+)\s*\}|\\([a-zA-Z@]+))")  # (the name defined: {\name} or \name)
+SPACE_RE = re.compile(r"\s*")
 INPUT_RE = re.compile(r"\\(?:input|include|subfile)\s*\{([^{}]+)\}")
 
 
@@ -132,6 +136,37 @@ def brace_group(text, i):
 BIB_ENTRY_RE = re.compile(r"@(\w+)\s*[{(]\s*([^,\s{}()]+)\s*,")
 ENTRY_START_RE = re.compile(r"(?m)^[ \t]*(@)[A-Za-z]+\s*[{(]")  # (where an @string, @comment or @preamble may begin too)
 FIELD_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*")
+
+
+BRACE_RE = re.compile(r"[{}]")
+
+
+class Braces:
+    """The {...} groups of a text, from one pass over it: where each unescaped { opens and its group ends, as
+    brace_group finds them, for code that looks at many groups of one text (brace_group on each of many that don't
+    close takes a time quadratic in the text's length, and copies each group's text)."""
+
+    def __init__(self, text):
+        self.opens, self.ends, stack = [], {}, []
+        for m in BRACE_RE.finditer(text):
+            j = m.start()
+            if escaped(text, j):
+                continue
+            if m.group() == "{":
+                stack.append(j)
+                self.opens.append(j)
+            elif stack:
+                self.ends[stack.pop()] = j + 1
+
+    def end(self, i):
+        """The index after the } that closes the group whose unescaped { is at i, or None (none closes it, or there is no
+        such { at i)."""
+        return self.ends.get(i)
+
+    def next_open(self, i, hi):
+        """The index of the first unescaped { from i on, before hi, or None."""
+        k = bisect.bisect_left(self.opens, i)
+        return self.opens[k] if k < len(self.opens) and self.opens[k] < hi else None
 
 
 def bib_entries(text):
@@ -206,7 +241,7 @@ def tex_order(paper_root, paths, read):
     reads them, for definitions that depend on it, as (text, start, end, reached): from the root file (the first one)
     down through \\input/\\include, each file's text up to an input, that input's file, then on; then the files not
     reached that way (reached False), each whole. read(path) gives a file's text (comments taken out)."""
-    done = set()
+    done, wanted = set(), set(paths)  # (wanted: paths, looked up in a set)
 
     def walk(path, reached):
         done.add(path)
@@ -220,7 +255,7 @@ def tex_order(paper_root, paths, read):
             if m:
                 pos = m.end()
                 child = os.path.normpath(os.path.join(paper_root, m.group(1).strip()))
-                child = next((c for c in (child, child + ".tex") if c in paths and c not in done), None)
+                child = next((c for c in (child, child + ".tex") if c in wanted and c not in done), None)
                 if child:
                     yield from walk(child, reached)
 
@@ -231,14 +266,83 @@ def tex_order(paper_root, paths, read):
             yield from walk(path, False)
 
 
+# What opens and closes a group in TeX: braces, \begingroup and \bgroup, and environments but the document.
+SCOPE_RE = re.compile(r"\\(?:(begingroup|bgroup)|endgroup|egroup)(?![a-zA-Z@])|\\(begin|end)\s*\{\s*([^{}\s]+)\s*\}|([{}])")
+
+
+def scope_depths(text):
+    """(points, depths): where groups open or close in text, and how many are open after each, from one pass; a
+    definition at depth 0 lasts (scope_depth)."""
+    points, depths, depth = [], [], 0
+    for m in SCOPE_RE.finditer(text):
+        if m.group(3) == "document" or m.group(4) and escaped(text, m.start()):
+            continue
+        depth = depth + 1 if m.group(1) or m.group(2) == "begin" or m.group(4) == "{" else max(0, depth - 1)
+        points.append(m.start())
+        depths.append(depth)
+    return points, depths
+
+
+def scope_depth(scopes, i):
+    """How many groups are open at text[i] (scopes: scope_depths(text))."""
+    k = bisect.bisect_left(scopes[0], i)
+    return scopes[1][k - 1] if k else 0
+
+
+def option_end(text, i):
+    """The index after the [...] at text[i] (its braces balanced; \\] is no bracket), or None if it doesn't close."""
+    depth = 0
+    for j in range(i + 1, len(text)):
+        if text[j] in "{}" and not escaped(text, j):
+            depth += 1 if text[j] == "{" else -1
+        elif text[j] == "]" and depth == 0 and not escaped(text, j):
+            return j + 1
+    return None
+
+
+def parse_definition(text, m, braces):
+    """What the definition whose command DEF_HEAD_RE matched (m) in text (comments taken out) does: (name, value, end),
+    or None if it is none. value: the text of a macro without arguments, or None for one with arguments (or a broken
+    definition). end: the index after the definition (its body's closing brace), where another definition is in its
+    body, not made until it is used; one whose option or body doesn't close runs to the end. name is None for an option
+    that isn't a number of arguments: no definition, but read no further there. braces: Braces(text)."""
+    n = DEF_NAME_RE.match(text, m.end())
+    if not n:
+        return None
+    name, i = n.group(1) or n.group(2), n.end()
+    i, args = SPACE_RE.match(text, i).end(), 0
+    if m.group(3):  # (\def\name, then its parameters up to the body: none in a macro without arguments)
+        if not text.startswith("{", i):
+            body = braces.next_open(i, len(text))
+            return name, None, len(text) if body is None else braces.end(body) or len(text)
+    else:  # (\newcommand{\name}[args][default]{body})
+        for option in range(2):
+            if not text.startswith("[", i):
+                break
+            if (j := option_end(text, i)) is None:
+                return name, None, len(text)
+            if option == 0 and not text[i + 1:j - 1].strip().isdigit():
+                return None, None, j
+            args = int(text[i + 1:j - 1]) if option == 0 else args  # (then the first argument's default)
+            i = SPACE_RE.match(text, j).end()
+        if not text.startswith("{", i):
+            return None, None, i  # (no body: no definition, but its options read)
+    end = braces.end(i)
+    return name, None if args else "" if end is None else text[i + 1:end - 1], end or len(text)
+
+
 def project_macros(paper_root, fls):
-    """Zero-argument macro definitions from the project's .tex files (those the build read).
+    """{name: body} of the macros without arguments that the project's .tex files (those the build read) define.
 
     Definitions are read in TeX's order (tex_order), from the root file (the first one read) down through
-    \\input/\\include, so a redefinition wins as in TeX, e.g. one in the root after \\input{preamble}.
-    Files not reached that way only add macros that are still undefined.
+    \\input/\\include, so a redefinition wins as in TeX, e.g. one in the root after \\input{preamble}, and one with
+    arguments ends the macro's text (but one local to a group: not \\gdef or \\xdef, in braces, \\begingroup or an
+    environment, the document's aside: scope_depths); a \\providecommand counts
+    only for a macro not defined yet, and a definition in another's body or in \\iffalse not at all (it is made only when
+    that macro is used, or never). Files not reached that way only add macros that are still undefined. In a time linear
+    in the files' length.
     """
-    macros = {}
+    macros, defined, parsed = {}, set(), {}
     paths = [os.path.normpath(os.path.join(paper_root, p)) for p in fls_inputs(fls) if p.endswith(".tex")]
     paths = [p for p in dict.fromkeys(paths) if in_paper(paper_root, p)]
 
@@ -246,11 +350,31 @@ def project_macros(paper_root, fls):
         with open(path, errors="replace") as f:
             return re.sub(r"((?<!\\)(?:\\\\)*)%.*\n?[ \t]*", r"\1", f.read())  # (a comment also eats the line break)
 
+    last = None  # (the part read before: (text, end))
     for text, start, end, reached in tex_order(paper_root, paths, read):
-        for d in MACRO_DEF_RE.finditer(text, start, end):
-            body, _ = brace_group(text, d.end())
-            if "#" not in body:
-                (macros.__setitem__ if reached else macros.setdefault)(d.group(1) or d.group(2), body)
+        if id(text) not in parsed:  # (text, so that its id stays its own)
+            blocks = false_blocks(text)
+            # (a file reached through an \input starts as deep in groups as that \input is: the part before ends there)
+            base = parsed[id(last[0])][6] + scope_depth(parsed[id(last[0])][5], last[1]) if reached and last else 0
+            parsed[id(text)] = [text, Braces(text), 0, blocks, [b[0] for b in blocks], scope_depths(text), base]
+        state, last = parsed[id(text)], (text, end)
+        braces, blocks, block_starts, scopes, base = state[1], state[3], state[4], state[5], state[6]
+        for m in DEF_HEAD_RE.finditer(text, start, end):
+            k = bisect.bisect_right(block_starts, m.start()) - 1
+            if m.start() < state[2] or escaped(text, m.start()) or k >= 0 and m.start() < blocks[k][1]:
+                continue
+            if not (found := parse_definition(text, m, braces)):
+                continue
+            name, value, state[2] = found
+            if name is None or name in defined and (m.group(1) == "provide" or not reached):
+                continue
+            if value is not None and "#" not in value:
+                macros[name] = value
+            elif base + scope_depth(scopes, m.start()) == 0 or m.group(3) in ("gdef", "xdef"):  # (not one local to a group)
+                macros.pop(name, None)
+            else:
+                continue
+            defined.add(name)
     return macros
 
 

@@ -182,10 +182,12 @@ rather than as typed: curly quotes, dashes, and simple math (`$\alpha$` as α).
   shows it. Words in captions and table cells are found too, as are words
   that the paper's own macros print (`\newcommand{\method}{FooNet}`).
   Select a table's or figure's label (Table 1) to put the note at the start of
-  its caption. Typed text is escaped, so `%`, `&` and `_` are safe; characters
-  pdflatex can't set (✓, →, emoji) are refused, and so is a note, reply or
-  reason longer than 2,000 characters as written into the source (where `\`
-  takes 16).
+  its caption. A few words of plain text at the end of what you comment on work
+  best: the note goes where all of them are when a place nearby has them, and
+  never inside a macro's definition. Typed text is escaped, so `%`, `&` and
+  `_` are safe; characters pdflatex can't set (✓, →, emoji) are refused, and so
+  is a note, reply or reason longer than 2,000 characters as written into the
+  source (where `\` takes 16).
 - **Reply, resolve, edit, delete.** In the bubbles and the sidebar, notes get
   ✓ (resolve), others' notes ↩ (reply: your note goes right after theirs), and
   your own ✎ (edit). ✕ (delete) appears only on notes written from the same

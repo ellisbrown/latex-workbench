@@ -2,7 +2,8 @@
 SyncTeX and poppler): the bibliography's SyncTeX lookups, which merge while a build follows another; inverse search's
 cache; the SyncTeX file read once per build for every lookup; the caches that requests share; the change baselines'
 git calls, made only when a ref may have moved; the margin notes' points; LATEX_WORKBENCH_ANON_TERMS; poppler's limits;
-stopping the notes-free pass before the warm standbys, and telling when its process group has ended."""
+stopping the notes-free pass before the warm standbys, and telling when its process group has ended; and a note's
+placement, quick and small whatever the paper's text."""
 
 import gzip
 import json
@@ -23,7 +24,7 @@ from .helpers import fake_server, git, patched, put, put_bytes
 def perf_checks():
     for check in (bib_span_checks, bib_merge_checks, inverse_cache_checks, synctex_text_checks, cache_race_checks,
                   vanishing_file_checks, ref_stamp_checks, margin_points_checks, anon_terms_checks, poppler_limit_checks, bounded_cache_checks,
-                  stop_notes_free_checks, group_alive_checks):
+                  stop_notes_free_checks, group_alive_checks, note_site_cost_checks):
         check()
 
 
@@ -613,3 +614,82 @@ def group_alive_checks():
         fail(f"group_alive: zombies only, a zombie leader with a running member, running, 0, -1: {found}; without /proc,"
              f" zombies only: {fallback}")
     ok("a process group of zombies counts as ended (live.py's stop doesn't wait for it), one with a running member doesn't")
+
+
+def note_site_cost_checks():
+    """Placing a note (note_writer.find_site, which runs holding NOTE_LOCK) takes little time and memory whatever a
+    coauthor who may edit wrote: a 300 KB line that uses a 1,000-letter macro 100,000 times (once 5 s and 1.7 GB);
+    macros that use each other a million times over; 30,000 captions, or their short captions, that don't close (once
+    minutes); a citation's option that doesn't close; 30,000 environments that don't end; an \\input of 100 large
+    files; 30,000 selected words; 20,000 nested captions; definitions with options that don't close, or nested; citations
+    whose options don't close; and then
+    the note's place out of 20,000 nested groups or among 5,000 protected marks (safe_site); and the paper's macros read
+    from such files (latex.project_macros)."""
+    import re
+    import tracemalloc
+    from latex_workbench import config, latex, note_writer
+    big = lambda: note_writer.MacroText({"m": "x" * 1000})
+    chain = {"a": "x" * 1000, "b": "\\a" * 10000, "c": "\\b" * 10000, **{f"d{i}": "\\c" * 50 for i in range(2000)}}
+    files = lambda key, raw, lo, hi: ((f"child{n}", "zulu " * 40000) for n in range(100))
+    reviewed = [("a", "\\m " * 100000 + "\n", 1)]
+    cases = [
+        ("one macro, 100,000 times", reviewed, "zulu yankee whisky", big, None),
+        ("macros of macros", [("a", "".join(f"\\d{i} " for i in range(2000)) + "\n", 1)], "zulu yankee whisky",
+         lambda: note_writer.MacroText(chain), None),
+        ("captions that don't close", [("a", "\\caption{" * 30000 + "\n", 1)], "zulu yankee whisky", None, None),
+        ("short captions that don't close", [("a", "\\caption[" * 30000 + "\n", 1)], "zulu yankee whisky", None, None),
+        ("a caption a line", [("a", "\\caption{\\ref{\n" * 30000, 30000)], "zulu yankee whisky", None, None),
+        ("a citation's option", [("a", "word\\cite" + "[" * 300000 + "\n", 1)], "word", None, None),
+        ("environments", [("a", "\\begin{x}" * 30000 + "\\end{y}" * 30000 + "\\caption{\nTable\n}\n", 2)], "Table 1", None, None),
+        ("an \\input of 100 large files", [("a", "\\input{x}\n", 1)], "zulu yankee whisky", big, files),
+        ("30,000 selected words", [("a", "Some words here \\m.\n" * 15000, 7000)], " ".join(f"w{i}x" for i in range(30000)),
+         big, None),
+        ("nested captions", [("a", "\\caption{" * 20000 + "Visible text" + "}" * 20000 + "\n", 1)], "Visible text", None, None),
+        ("definitions with options that don't close", [("a", "\\newcommand{\\a}[" * 30000 + "\n", 1)], "zulu yankee", big, None),
+        ("nested definitions", [("a", "\\def\\a{" * 30000 + "}" * 30000 + "\n", 1)], "zulu yankee", big, None),
+        ("citations whose options don't close", [("a", "Word" + "\\cite[" * 30000 + "\n", 1)], "Word", None, None),
+    ]
+    slow = []
+    for what, sources, selection, macros, included in cases:
+        began = time.monotonic()
+        note_writer.find_site(sources, selection, macros, included)
+        if (took := time.monotonic() - began) > 2:
+            slow.append(f"{what}: {took:.1f} s")
+    # (where the note then goes, out of headings, notes and protected text: safe_site, once quadratic in the nesting)
+    nested = "{" * 20000 + "Visible words here" + "}" * 20000 + "\n"
+    marked = "{PROTECTED " * 5000 + "Visible words here" + "}" * 5000 + "\n"
+    named = "\\relax{" * 20000 + "Visible words here" + "}" * 20000 + "\n"
+    for what, raw, protected in (("deep groups", nested, None), ("protected marks in groups", marked, re.compile("PROTECTED")),
+                                 ("groups after commands, with a long note macro", named, None)):
+        began = time.monotonic()
+        with patched(config, PROTECTED_RE=protected):
+            site = note_writer.find_site([("a", raw, 1)], "Visible words")  # (inside the groups: " here" follows)
+            added = note_writer.add_note("a.tex", "a.tex", raw, site[2:], "eb", "EB", {"text": "x"}, ["eb", "x" * 100000],
+                                         write=lambda *args: None)
+        if (took := time.monotonic() - began) > 2 or site[2] != raw.index(" here") or added[0] != 200:
+            slow.append(f"a note's place in {what}: {took:.1f} s (at {site[2]})")
+    # (the paper's macros read from such files: latex.project_macros)
+    with tempfile.TemporaryDirectory(prefix="latex-workbench-check-") as tmp:
+        for text in ("\\newcommand\\demo" + " " * 200000 + "X\n", "\\newcommand{\\a}[" * 30000 + "\n",
+                     "\\def\\a{" * 30000 + "}" * 30000 + "\n", "\\newcommand{\\b}{" * 30000 + "\n",
+                     "\\newcommand{\\c}{" + "x" * 1000 + "}" + "\\let\\d\\c" * 30000 + "\n",
+                     "\\newcommand{\\e}[1][{" * 20000 + "}]" * 20000 + "X\n", "\\begin{" + " " * 200000 + "X\n"):
+            put(os.path.join(tmp, "main.tex"), text)
+            put(os.path.join(tmp, "build", "main-live.fls"), "INPUT ./main.tex\n")
+            began = time.monotonic()
+            latex.project_macros(tmp, os.path.join(tmp, "build", "main-live.fls"))
+            if (took := time.monotonic() - began) > 2:
+                slow.append(f"the paper's macros from {text[:30]!r}...: {took:.1f} s")
+    tracemalloc.start()
+    try:
+        note_writer.find_site(reviewed, "zulu yankee whisky", big)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    if peak > 100_000_000:
+        slow.append(f"one macro, 100,000 times: {peak / 1e6:.0f} MB")
+    if slow:
+        fail("placing a note takes too long or too much memory: " + "; ".join(slow))
+    ok("placing a note is quick and small (under 2 s and 100 MB) with a macro used 100,000 times, macros of macros,"
+       " captions, options and definitions that don't close, environments that don't end, many large \\input files, a long"
+       " selection, deep nesting or many protected marks; and so is reading the paper's macros from such files")

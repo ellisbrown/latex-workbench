@@ -69,15 +69,26 @@ def rebuild_stop_checks(sh):
     build = os.path.join(root, "build")
     forged = {"main-status.status.json": json.dumps({"ok": False, "time": "00:00:00", "errors": [{"msg": "forged"}]}),
               "main-live.building": "", "main-live.published.json": json.dumps({"mtime": 1, "size": 1})}
+
+    def own(info):  # (the server's own state: no run on, the last one good, nothing of the forged files)
+        return (info.get("building") is False and "forged" not in json.dumps(info.get("build"))
+                and (info.get("build") or {}).get("ok") and "overwritten" not in info)
+    # (A rebuild may still start after the last one settled, slow.tex's removal seen late: a status read during it says
+    # building, as it should. So wait for the server's own state, before and with the forged files: a status that
+    # followed them would never get there, the .building marker being an hour ahead.)
+    wait_for("the shared copy's build to settle before files are forged in build/", lambda: own(shared_status(sh)), timeout=120)
     for name, text in forged.items():
         put(os.path.join(build, name), text)
     future = time.time_ns() + 3_600_000_000_000
     os.utime(os.path.join(build, "main-live.building"), ns=(future, future))
-    info = shared_status(sh)
-    for name in forged:
-        os.remove(os.path.join(build, name))
-    if (info.get("building") is not False or "forged" in json.dumps(info.get("build")) or not (info.get("build") or {}).get("ok")
-            or "overwritten" in info):
+    try:
+        end = time.monotonic() + 60
+        while not own(info := shared_status(sh)) and time.monotonic() < end:
+            time.sleep(0.2)
+    finally:
+        for name in forged:
+            os.remove(os.path.join(build, name))
+    if not own(info):
         fail(f"the shared copy's status follows files forged in build/: building {info.get('building')}, build"
              f" {info.get('build')}, overwritten {info.get('overwritten')}")
     ok("the shared copy's status ignores a status, a .building marker and a record of what was published forged in build/")

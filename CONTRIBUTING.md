@@ -195,6 +195,9 @@ Use these rather than writing another:
   never through a link.
 - `latex.bib_entries` and `latex.parsed_file`: the one BibTeX reading, kept per
   file and version.
+- `latex.Braces`: where every `{...}` group of a text ends, as `brace_group`
+  finds it, from one pass (for many groups that don't close, `brace_group` on
+  each takes a time quadratic in the text's length).
 - `synctex.Kept`: a value computed once per version of a file.
 - `handler.POSTS`: the actions; a new one also needs a role in
   `roles.least_role` and a case in `checks/shared_access.py`.
